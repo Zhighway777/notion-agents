@@ -200,9 +200,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def worker(self):
         return Worker(self.config, self.notion, self.store, self.fake_runner)
 
-    def enable_handoff(self):
-        props = self.notion.p["properties"]
-        props["允许 Agent 转派"] = {"type": "checkbox", "checkbox": True}
+    def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
 
     async def delegate(self, config, run, store):
@@ -212,7 +210,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_round_trip_cli_resume_and_lost_handoff_callback_replies(self):
         self.notion = RemoteCommentNotion(page())
-        self.enable_handoff()
+        self.enable_claude()
         self.notion.p["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
         # Run the production command builder, child process and event parsers in both directions.
         script = self.root / "cli"
@@ -264,7 +262,9 @@ else:
         self.assertEqual(value(self.notion.p, "最近运行 ID"), runs[-1]["id"])
 
     async def test_claude_to_codex_return_result_only(self):
-        self.enable_handoff()
+        self.enable_claude()
+        self.notion.p["properties"]["允许 Agent 转派"] = {"type": "checkbox", "checkbox": False}
+        self.notion.p["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": False}
         self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
         async def research(config, run, store):
             await self.fake_runner(config, run, store)
@@ -278,7 +278,7 @@ else:
         self.assertIn("自动派单 · Codex", "".join(self.notion.comments.values()))
 
     async def test_unlimited_handoffs_allow_manual_dual_mentions_in_order(self):
-        self.enable_handoff()
+        self.enable_claude()
         worker = Worker(self.config, self.notion, self.store, self.delegate)
         for _ in range(6):
             await worker.scan()
@@ -290,28 +290,41 @@ else:
         self.assertEqual([r["agent"] for r in self.store.all()[6:]], ["Claude Code", "Codex"])
         self.assertTrue(all("automatic" not in r for r in self.store.all()[6:]))
 
-    async def test_only_checked_checkbox_authorizes_dispatch(self):
-        for prop in [{}, {"type":"checkbox", "checkbox":False}, {"type":"number", "number":1}]:
-            self.notion.p["properties"]["允许 Agent 转派"] = prop
+    async def test_disabled_card_blocks_automatic_handoffs_but_accepts_manual_mentions(self):
+        self.enable_claude()
+        props = self.notion.p["properties"]
+        for fields in (
+            {"允许 Agent 转派": {"type": "checkbox", "checkbox": False}},
+            {"禁用 Agent 转派": {"type": "number", "number": 1}},
+            {"禁用 Agent 转派": {"type": "checkbox", "checkbox": True},
+             "允许 Agent 转派": {"type": "checkbox", "checkbox": True}},
+        ):
+            props.pop("禁用 Agent 转派", None)
+            props.pop("允许 Agent 转派", None)
+            props.update(fields)
             self.notion.update("page-1", status="待办")
             await Worker(self.config, self.notion, self.store, self.delegate).scan()
             await self.worker().scan()
         self.assertEqual(self.calls, 3)
         self.assertFalse(any(r.get("actions") for r in self.store.all()))
+        self.incoming("@claude 手动审查")
+        await self.worker().scan()
+        self.assertEqual([r["agent"] for r in self.store.all()], ["Codex"] * 3 + ["Claude Code"])
 
     async def test_revocation_stops_pending_dispatch_even_after_restart(self):
-        self.enable_handoff()
+        self.enable_claude()
         await Worker(self.config, self.notion, self.store, self.delegate).scan()
-        self.notion.p["properties"]["允许 Agent 转派"]["checkbox"] = False
+        opt_out = {"type": "checkbox", "checkbox": True}
+        self.notion.p["properties"]["禁用 Agent 转派"] = opt_out
         await self.worker().scan()
         self.restart()
-        self.enable_handoff()
+        opt_out["checkbox"] = False
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
         self.assertIn("已关闭转派", "".join(self.notion.comments.values()))
 
     async def test_unavailable_target_leaves_manual_takeover(self):
-        self.enable_handoff()
+        self.enable_claude()
         await Worker(self.config, self.notion, self.store, self.delegate).scan()
         self.config.agents["Claude Code"]["enabled"] = False
         await self.worker().scan()
@@ -319,7 +332,7 @@ else:
         self.assertEqual(self.calls, 1)
 
     async def test_failed_target_does_not_wake_sender(self):
-        self.enable_handoff()
+        self.enable_claude()
         async def fail_review(config, run, store):
             await self.delegate(config, run, store)
             if run["agent"] == "Claude Code":
@@ -331,17 +344,17 @@ else:
         self.assertIn("自动派单失败：会话无法恢复", "".join(self.notion.comments.values()))
 
     async def test_callback_also_checks_checkbox(self):
-        self.enable_handoff()
+        self.enable_claude()
         worker = Worker(self.config, self.notion, self.store, self.delegate)
         await worker.scan()
         await worker.scan()
-        self.notion.p["properties"]["允许 Agent 转派"]["checkbox"] = False
+        self.notion.p["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": True}
         await worker.scan()
         self.assertEqual(self.calls, 2)
         self.assertIn("自动续跑停止", "".join(self.notion.comments.values()))
 
     async def test_only_final_addressed_request_dispatches(self):
-        self.enable_handoff()
+        self.enable_claude()
         verdict = {"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""}
         for note in ["文中引用 @claude 调研。", "> @claude 引用", "@claude 示例\n另外还有结论。",
                      "```text\n@claude 示例\n```", "@codex 请自己继续", "@claude"]:
@@ -1010,7 +1023,7 @@ else:
         parent["id"] = "parent"
         parent["url"] = "https://www.notion.so/parent-link"
         parent["properties"]["任务"]["title"] = rich("直接父卡标题")
-        parent["properties"]["允许 Agent 转派"] = {"type": "checkbox", "checkbox": True}
+        parent["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": True}
         for card, ancestor in ((parent, root), (child, parent)):
             card["properties"]["父项目"] = {"type": "relation", "relation": [{"id": ancestor["id"]}]}
             card["properties"]["项目"]["relation"] = []
@@ -1065,7 +1078,7 @@ else:
         for run, expected in zip(runs, ("直接父卡正文", "父卡修订正文")):
             snap = run["snapshot"]
             self.assertEqual((snap["agent"], snap["kind"], snap["project"]), ("Claude Code", "代码", "project-1"))
-            self.assertFalse(snap["delegation_allowed"])
+            self.assertTrue(snap["delegation_allowed"])
             directory = Path(run["run_dir"])
             self.assertEqual(json.loads((directory / "snapshot.json").read_text())["snapshot"], snap)
             prompt = (directory / "prompt.txt").read_text()

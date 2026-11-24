@@ -32,12 +32,22 @@ def checked(page, name):
     return prop.get("type") == "checkbox" and prop.get("checkbox") is True
 
 
+def delegation_allowed(page):
+    props = page.get("properties", {})
+    if "禁用 Agent 转派" in props:
+        opt_out = props["禁用 Agent 转派"]
+        return opt_out.get("type") == "checkbox" and opt_out.get("checkbox") is False
+    if "允许 Agent 转派" in props:
+        return checked(page, "允许 Agent 转派")
+    return True
+
+
 def task_snapshot(page, body):
     return {**({"parent": page["direct_parent"]} if "direct_parent" in page else {}),
             "title": value(page, "任务"), "body": body,
             "machine": "" if page.get("properties", {}).get("项目", {}).get("type") == "relation" else value(page, "执行机器"),
             "disable_memory": checked(page, "禁用记忆"),
-            "delegation_allowed": checked(page, "允许 Agent 转派"), "agent": assignee(page), "project": project_key(page),
+            "delegation_allowed": delegation_allowed(page), "agent": assignee(page), "project": project_key(page),
             "project_type": page.get("properties", {}).get("项目", {}).get("type"), "kind": value(page, "类型"),
             "edited": page.get("last_edited_time"), "previous_run_id": value(page, "最近运行 ID")}
 
@@ -73,7 +83,8 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
         prompt += (f"\n--- 直接父卡（供理解本卡任务）---\n{parent['title']}\n"
                    f"{parent['url']}\n{parent['body']}\n")
     if task.get("delegation_allowed"):
-        prompt += "\n本卡已勾选「允许 Agent 转派」。\n"
+        prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
+                   "@codex 或 @claude 加具体要求，随后照常输出验收 JSON。\n")
     if run.get("automatic"):
         action = run["automatic"]
         prompt += ("\n--- 本轮自动" + action["kind"] + " ---\n"
@@ -616,7 +627,7 @@ class Worker:
             self.seal(run, "启动前路由或状态变化，未启动 Agent")
             self.try_deliver(run)
             return
-        if automatic and not checked(check, "允许 Agent 转派"):
+        if automatic and not delegation_allowed(check):
             self.seal(run, "启动前用户已关闭转派")
             self.try_deliver(run)
             return
