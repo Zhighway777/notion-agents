@@ -10,9 +10,34 @@ import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from sys import platform
 
 
-AGENT_NAMES = ("Codex", "Claude Code")
+AGENT_NAMES = ("Codex", "Claude Code", "agy")
+PROXY_VARIABLES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+PROXY_VARIABLES |= {key.lower() for key in PROXY_VARIABLES}
+
+
+def agent_supported(name):
+    return name != "agy" or platform == "darwin"
+
+
+def validate_agy(agent):
+    if "enabled" in agent and not isinstance(agent["enabled"], bool):
+        raise ValueError("agy enabled 必须为布尔值")
+    if "args" in agent:
+        raise ValueError("agy 不支持自定义 args，请使用 permissions 配置权限规则")
+    permissions = agent.get("permissions", {})
+    if not isinstance(permissions, dict) or not all(
+            kind in {"allow", "ask", "deny"} and isinstance(rules, list)
+            and all(isinstance(rule, str) and rule.strip() for rule in rules)
+            for kind, rules in permissions.items()):
+        raise ValueError("agy permissions 只接受 allow、ask、deny 字符串数组")
+    proxies = agent.get("proxy_env", {})
+    if not isinstance(proxies, dict) or not all(
+            key in PROXY_VARIABLES and isinstance(value, str) and "\0" not in value
+            for key, value in proxies.items()):
+        raise ValueError("agy proxy_env 只接受 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及其小写环境变量")
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -92,6 +117,8 @@ def load(path: Path) -> Config:
         binary = agent.get("command", "")
         if not Path(binary).is_absolute():
             raise ValueError(f"{name} command 必须是绝对路径")
+        if name == "agy":
+            validate_agy(agent)
         if name == "Codex":
             servers = agent.get("memory_mcp_servers", [])
             if not isinstance(servers, list) or not all(

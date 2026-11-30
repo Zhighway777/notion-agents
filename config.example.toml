@@ -27,6 +27,15 @@ memory_mcp_servers = []
 command = "/opt/homebrew/bin/claude"
 args = ["--permission-mode", "dontAsk"]
 
+# 仅在 macOS 的本机配置中取消注释；部署前保持关闭。
+# [agents.agy]
+# command = "/Users/your-user/.local/bin/agy"
+# enabled = true
+# [agents.agy.proxy_env]
+# HTTPS_PROXY = "socks5://127.0.0.1:7890"
+# [agents.agy.permissions]
+# deny = ["command(git push)"]
+
 [projects.research]
 path = "/absolute/path/to/reference-materials"
 

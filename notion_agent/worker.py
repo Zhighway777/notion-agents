@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import workspace
-from .config import AGENT_NAMES, load
+from .config import AGENT_NAMES, agent_supported, load
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .runners import execute, process_alive, parse_events
 
@@ -21,6 +21,9 @@ log = logging.getLogger(__name__)
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
 MANUAL = "未指定自动执行的 Agent"
+AGY_MAC_ONLY = "agy 仅在 macOS 启用"
+AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
+AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
 
 
 def now():
@@ -56,7 +59,7 @@ def fingerprint(snapshot):
     return hashlib.sha256(json.dumps({k: v for k, v in snapshot.items() if k != "edited"}, sort_keys=True).encode()).hexdigest()
 
 
-def prompt_for(run):
+def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
     prompt = f"""你正在执行由用户通过 Notion 明确派发给本机的任务。
 任务：{task['title']}
@@ -83,8 +86,9 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
         prompt += (f"\n--- 直接父卡（供理解本卡任务）---\n{parent['title']}\n"
                    f"{parent['url']}\n{parent['body']}\n")
     if task.get("delegation_allowed"):
+        aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
         prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
-                   "@codex 或 @claude 加具体要求，随后照常输出验收 JSON。\n")
+                   f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
     if run.get("automatic"):
         action = run["automatic"]
         prompt += ("\n--- 本轮自动" + action["kind"] + " ---\n"
@@ -101,9 +105,8 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 
 
 def mentioned_agents(text):
-    aliases = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code"}
-    names = re.findall(r"(?<![A-Za-z0-9_@])@(codex|claude(?:[ \t]+code)?)(?![A-Za-z0-9_-])", text, re.I)
-    return list(dict.fromkeys(aliases[re.sub(r"[ \t]+", " ", n.lower())] for n in names))
+    names = re.findall(rf"(?<![A-Za-z0-9_@])@({AGENT_ALIAS_PATTERN})(?![A-Za-z0-9_-])", text, re.I)
+    return list(dict.fromkeys(AGENT_ALIASES[re.sub(r"[ \t]+", " ", n.lower())] for n in names))
 
 
 def outcome(answer):
@@ -139,10 +142,10 @@ def delegation_request(run, answer):
     if not run["snapshot"].get("delegation_allowed") or not answer:
         return []
     line = answer.splitlines()[-1]
-    match = re.fullmatch(r"@(claude code|claude|codex)[ \t]+(\S.*)", line, re.I)
+    match = re.fullmatch(rf"@({AGENT_ALIAS_PATTERN})[ \t]+(\S.*)", line, re.I)
     if not match:
         return []
-    agent = "Codex" if match[1].lower() == "codex" else "Claude Code"
+    agent = AGENT_ALIASES[re.sub(r"[ \t]+", " ", match[1].lower())]
     if agent == run["agent"]:
         return []
     action = {"kind": "派单", "agent": agent, "task": match[2]}
@@ -230,8 +233,12 @@ class Worker:
         agent = trigger_agent or assignee(page)
         if not trigger_agent and agent not in AGENT_NAMES:
             return MANUAL
+        if not agent_supported(agent):
+            return AGY_MAC_ONLY
         if agent not in c.agents or not c.agents[agent].get("enabled", True):
             return "Agent 未启用"
+        if agent == "agy" and checked(page, "禁用记忆"):
+            return "agy 暂不支持按任务禁用记忆"
         if not os.access(c.agents[agent]["command"], os.X_OK):
             return "Agent CLI 不存在或不可执行"
         if not value(page, "任务").strip():
@@ -292,8 +299,11 @@ class Worker:
     def seal(self, run, error=None):
         if error:
             run["error"] = error
-        if (run.get("automatic") and run.get("resume_session_id") and run.get("protocol_success")
-                and run.get("session_id") != run["resume_session_id"]):
+        session = run.get("session_id")
+        verify_resume = run.get("automatic") and run.get("protocol_success")
+        if run["agent"] == "agy":
+            verify_resume = session or run.get("protocol_success")
+        if verify_resume and run.get("resume_session_id") and session != run["resume_session_id"]:
             run["error"] = "CLI 未确认恢复指定的原会话"
             run["session_id"] = None
         verdict = outcome(run.get("answer", ""))
@@ -314,13 +324,16 @@ class Worker:
             if run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
-            run["actions"] = delegation_request(run, answer) if succeeded else []
+            run["actions"] = [action for action in delegation_request(run, answer)
+                              if agent_supported(action["agent"])] if succeeded else []
             if automatic := run.get("automatic"):
                 label = "自动" + automatic["kind"]
                 answer = label + " · " + run["agent"] + "\n\n" + answer
                 if not succeeded:
                     reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
                     answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
+            elif run["agent"] == "agy" and run.get("permission_denied"):
+                answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
             run["reply_chunks"] = [answer[i:i + 18000] for i in range(0, len(answer), 18000)]
         run.update(phase="delivering", sent_chunks=run.get("sent_chunks", {}))
         self.store.put(run, stats=self.execution_stats(run))
@@ -517,7 +530,7 @@ class Worker:
             else:
                 self.reject(page, reason)
         reason = self.candidate(page, agent)
-        if reason in (WAITING, MANUAL):
+        if reason in (WAITING, MANUAL, AGY_MAC_ONLY):
             return
         if reason:
             decline(reason)
@@ -649,7 +662,9 @@ class Worker:
                 self.store.put(run)
             (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
             (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
-            (run_dir / "prompt.txt").write_text(prompt_for(run))
+            agy_settings = config.agents.get("agy")
+            agy_enabled = bool(agent_supported("agy") and agy_settings and agy_settings.get("enabled", True))
+            (run_dir / "prompt.txt").write_text(prompt_for(run, agy_enabled=agy_enabled))
             self.store.put(run)
             await self.runner(config, run, self.store)
         except asyncio.CancelledError:
@@ -703,7 +718,7 @@ class Worker:
             if reason == WAITING:
                 log.info("任务 %s 等待本地运行对账，本轮跳过", page["id"])
                 continue
-            if reason == MANUAL:
+            if reason in (MANUAL, AGY_MAC_ONLY):
                 continue
             claimed = len(self.store.history(page["id"]))
             try:
@@ -758,8 +773,8 @@ class Worker:
             for agent in agents:
                 if self.store.triggered(page["id"], comment["id"], agent):
                     continue
-                if (reason := self.candidate(page, agent)) == WAITING:
-                    continue  # Retried after reconciliation; no notice on a waiting issue.
+                if (reason := self.candidate(page, agent)) in (WAITING, AGY_MAC_ONLY):
+                    continue
                 if reason:
                     self.comment_problem(page, comment, agent, reason)
                     continue

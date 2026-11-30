@@ -1,6 +1,6 @@
 # Notion 本机 Agent 执行器
 
-从 Notion 任务看板领取指定给本机的待办，启动本机 Codex 或 Claude Code，将完整结果写入卡片原生评论，再进入「待我验收」或「需处理」。用户决定何时移到「完成」。
+从 Notion 任务看板领取指定给本机的待办，启动本机 Codex、Claude Code 或 macOS 上的 agy，将完整结果写入卡片原生评论，再进入「待我验收」或「需处理」。用户决定何时移到「完成」。
 
 Python 3.11+，Mac / Linux，使用标准库直接访问官方 Notion API，无运行时第三方依赖。每机并发 1，默认 30 秒轮询。代码和调研任务均直接在项目目录执行，不创建 worktree 或切换分支。CLI 和用户登录沿用本机环境，不自动绕过权限。
 
@@ -55,15 +55,15 @@ python3 -m notion_agent run
 
 关联模式无需运行 `register`；该命令只兼容旧版下拉字段。`dry-run` 只读远端并显示候选和拒绝原因，不领取、写状态或启动 Agent；本地会初始化 SQLite。`once` 先恢复待回写任务，再扫描并最多执行一项，执行结束才退出。`run` 常驻。
 
-项目记录正文作为该项目的长期指令：Codex 通过 `developer_instructions` 注入，Claude Code 通过 `--append-system-prompt` 追加。任务正文单独作为本次任务输入。每次接单保存项目正文到运行快照和 `project-instructions.txt`；正文读取失败或读取时发生修改，不启动任务。空白正文不追加指令；单次指令上限 64000 UTF-8 字节。`default` 是普通兜底项目，不是其他项目的全局默认配置；独立任务须明确选择项目，子卡可沿用父卡的项目。
+项目记录正文作为该项目的长期指令。Codex 通过 `developer_instructions` 注入，Claude Code 通过 `--append-system-prompt` 追加，agy 将长期指令放在 stdin 消息的任务正文之前。每次接单保存项目正文到运行快照和 `project-instructions.txt`。正文读取失败或读取时发生修改会阻止启动。空白正文不追加指令，单次指令上限 64000 UTF-8 字节。`default` 是普通兜底项目。独立任务须明确选择项目，子卡可沿用父卡的项目。
 
-工作区的 [Agent.md](https://www.notion.so/YOUR_PAGE_ID) 解释任务、项目、文档、评论和验收约定。`agent_guide_page_id` 指定其页面 ID；每次接单读取正文并保存为 `workspace-guide.txt`，与项目正文一起传入执行器。配置为空时不读取该页面。`comments = false` 只关闭开始处理通知，最终答复仍通过评论交付。程序通知的评论显示名为「调度程序」，实际回答显示为「Codex」或「Claude Code」。这只是评论显示名，真实创建者仍由 Notion 凭据身份决定。
+工作区的 [Agent.md](https://www.notion.so/YOUR_PAGE_ID) 解释任务、项目、文档、评论和验收约定。`agent_guide_page_id` 指定其页面 ID；每次接单读取正文并保存为 `workspace-guide.txt`，与项目正文一起传入执行器。配置为空时不读取该页面。`comments = false` 只关闭开始处理通知，最终答复仍通过评论交付。程序通知的评论显示名为「调度程序」，实际回答使用执行 Agent 的名称。真实创建者由 Notion 凭据身份决定。
 
 ## 怎么派单
 
 卡片需要有标题、有效正文、状态「待办」、一个关联项目、已启用 Agent 和类型「代码／调研」。任务不再填写执行机器；由关联的项目配置决定。建议先填正文、验收条件与项目，最后设为待办。
 
-只有生效的「执行人」为 Codex 或 Claude Code 的待办会自动派单。旧看板的「执行 Agent」字段仍可用。手动处理的卡可选 `None` 或其他人工执行人。没有继承来源的卡也可留空。跳过的卡保持原状态，仍可通过评论明确 `@` 一个 Agent。
+「执行人」支持 Codex、Claude Code 和 agy，其中 agy 仅在配置启用它的 macOS 上执行。旧看板的「执行 Agent」字段仍可用。手动处理的卡可选 `None` 或其他人工执行人。没有继承来源的卡也可留空。手动处理的卡仍可通过评论明确 `@` 一个 Agent。
 
 使用父子卡时，在现有任务表启用 Notion 原生「子项目」。运行 `python3 -m notion_agent doctor` 可查看识别到的父项字段。若父项字段使用了自定义名称，在 `config.toml` 填写 `parent_property = "实际父项字段名"`，选择从子卡指向父卡的那一列。启用或改名后重启服务以重新读取表结构。
 
@@ -77,7 +77,7 @@ python3 -m notion_agent run
 
 ### 评论里派发和续聊
 
-在 issue 的页面级评论或已有页面讨论线程中，直接输入 `@codex 请修正反馈`、`@claude review 当前改动`，或 `@Claude Code 再检查一次`。大小写不敏感；这里的 @ 是文字指令，暂不映射 Notion 菜单里的用户或自定义 Agent 对象。
+在 issue 的页面级评论或已有页面讨论线程中，直接输入 `@codex 请修正反馈`、`@claude review 当前改动` 或 `@agy 再检查一次`。`@Claude Code` 也是有效写法。大小写不敏感，直接键入文字即可。
 
 - 同一 issue 中，目标 Agent 已有本机会话就通过明确的会话 ID 续聊；首次加入则创建会话。新加入者会收到当前正文、项目指令、历史交付和截至触发评论的可见评论。历史交付保留最后 48000 字符，评论保留最后 24000 字符，本次指令完整保留。
 - 最早领取本 issue 的 Agent 是主 Agent，负责「执行中」「待我验收」「需处理」、运行摘要及最近运行记录。附属 Agent 只在触发评论所在的讨论中回复，不修改上述属性；附属失败也不会改变主任务状态。主 Agent 的角色固定；不要通过修改「执行人」转交角色，其他 Agent 通过评论调用。
@@ -92,7 +92,34 @@ python3 -m notion_agent run
 
 代码和调研任务都直接使用配置的项目目录，保留已有文件和未提交改动。不要求 Git 仓库、干净工作区或基线分支，不自动创建目录、切换分支、提交、推送或合并。每机一次执行一个任务。项目指令、MCP、技能和记忆的加载效果需分别实测，不能由 CLI 已安装推断。
 
-最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude 的 permission_denials 也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
+最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude Code 和 agy 报告的工具权限拒绝也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
+
+### 在 Mac 启用 agy
+
+先以运行 launchd 服务的 macOS 用户登录 agy 并确认绝对路径。项目配置中的执行机器需与 `machine_id` 一致。保留现有项目关联和其他 Agent 配置，在 Mac 的 `config.toml` 加入以下配置。
+
+```toml
+[agents.agy]
+command = "/Users/your-user/.local/bin/agy"
+enabled = true
+
+[agents.agy.proxy_env]
+HTTPS_PROXY = "socks5://127.0.0.1:7890"
+
+# 可选。以下规则只应用于调度器启动的 agy 会话。
+# [agents.agy.permissions]
+# deny = ["command(git push)"]
+# ask = ["command(npm publish)"]
+```
+
+`proxy_env` 支持 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写写法。配置值只传给 agy 子进程。launchd 可直接启动绝对路径指定的 CLI，代理也由调度器注入，无需交互 shell 的代理函数。保持本机代理监听该地址。
+
+调度器传入 `--mode auto --sandbox`，在会话设置里关闭工作区外访问。当 agy 回退到默认模式时，`proceed-in-sandbox` 仍允许沙箱内终端命令。可在 `permissions` 填写 `allow`、`ask` 和 `deny` 字符串数组。CLI 无法判断被拒工具是否为任务必需，因此任一权限拒绝都会使该轮交付判为「需处理」，即使 CLI 退出码为 0。附属 Agent 会在评论说明失败。参考 [Antigravity CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
+
+1. Mac 上的现有运行结束后，把已审阅的 worker 部署到 launchd 的工作目录。将上述 agy 配置加入服务的 `config.toml`，使用本机实际的 CLI 路径和代理端口。
+2. 沿用服务账号现有的 Notion 凭据配置，对部署目录运行 `python3 -m notion_agent doctor`。重启 `launchctl kickstart -k gui/$(id -u)/top.mclab.notion-agent`，确认服务运行且完成扫描。
+3. 在任务看板的「执行人」单选字段追加 `agy`。若启用了执行记录表，也可在其 `Agent` 单选字段追加 `agy`。保留现有选项。Linux 无需新增配置，Linux 项目的 agy 派单和 `@agy` 评论会被跳过。
+4. 用关联 Mac 项目的测试卡选择 `agy` 并置为「待办」，请它在终端运行 `pwd`。验收后在同一张卡评论 `@agy 请继续`，检查同一会话的回复。在隔离测试配置下用 `deny = ["command(pwd)"]` 验证权限拒绝回写「需处理」。
 
 ## 按 Issue 禁用 Agent 记忆
 
@@ -100,6 +127,7 @@ python3 -m notion_agent run
 
 - Codex 追加 `--disable plugins --disable hooks --disable memories`。独立注册的记忆 MCP 还要在各机 `config.toml` 的 `[agents.Codex]` 中列出。例如 Linux 上的 `memory_mcp_servers = ["hindsight", "openviking"]` 会分别追加 `-c mcp_servers.hindsight.enabled=false` 和 `-c mcp_servers.openviking.enabled=false`。只填写本机已配置的独立服务名，插件提供的 MCP 随插件关闭。名单留空时只关闭三个功能开关。
 - Claude Code 追加 `--safe-mode`。本机核对的 2.1.308 会同时关闭内建自动记忆、自定义插件、Hook、MCP、技能和 CLAUDE.md。内建终端仍遵循该机原有的工具权限。
+- agy 暂无本调度器支持的等效开关。勾选 `禁用记忆` 的卡片会收到无法用 agy 接单的原因。
 
 **Review 通过后上线**
 
@@ -110,7 +138,7 @@ python3 -m notion_agent run
 
 ## 同卡 Agent 转派
 
-默认允许 Codex 和 Claude Code 在同一张卡里转派。可在任务看板添加名为 `禁用 Agent 转派` 的复选框，勾选后关闭这张卡的自动转派。仅有旧版 `允许 Agent 转派` 字段的看板继续按旧字段的勾选值处理。两个字段同时存在时，以 `禁用 Agent 转派` 为准。
+默认允许 Agent 在同一张卡里转派，配置启用 agy 的 Mac 可使用 `@agy`。可在任务看板添加名为 `禁用 Agent 转派` 的复选框，勾选后关闭这张卡的自动转派。仅有旧版 `允许 Agent 转派` 字段的看板继续按旧字段的勾选值处理。两个字段同时存在时，以 `禁用 Agent 转派` 为准。
 
 Agent 在可见回复的最后单独写一行交办，验收 JSON 照常放在下一行。例如：
 
@@ -141,7 +169,7 @@ python3 -m notion_agent status
 python3 -m notion_agent logs RUN_ID
 ```
 
-`.state/runs/<run-id>/` 下保留需求快照、实际提示词、结构化事件、stderr 和最终回答；实际代码及产出保存在项目目录。会话 ID 来自 CLI 真实输出。自动续聊通过上面的评论指令完成。手工恢复会话可使用 `codex exec resume SESSION_ID` 或 `claude --resume SESSION_ID`；先停止服务并核对卡片，手动恢复不会自动接回原 worker。
+`.state/runs/<run-id>/` 下保留需求快照、提示词、结构化事件、stderr 和最终回答。实际代码及产出保存在项目目录。会话 ID 来自 CLI 真实输出。自动续聊通过上面的评论指令完成。手工恢复会话可使用 `codex exec resume SESSION_ID`、`claude --resume SESSION_ID` 或 `agy --conversation SESSION_ID`。先停止服务并核对卡片，手动恢复不会自动接回原 worker。
 
 - SQLite 使用 DELETE 日志模式，状态保存在运行目录的 `.state` 下；先记领取，再写 Notion「执行中」和运行 ID，确认成功后启动进程。
 - Agent 完成后先保存完整交付，再回复原生评论，最后更新状态。评论回执、发送前快照和作者信息保存在本地；响应丢失时先对账，不在正文添加技术标记，不重新执行 Agent。无法唯一确认评论是否写入时保留待回写状态，不重复发送。
@@ -208,5 +236,7 @@ python3 -m unittest discover -s tests -v
 已通过 Notion 插件读需求、读真实 schema 和原卡片，并增量补齐机器、项目、运行 ID、运行摘要及「需处理」状态；已有卡片未修改。本机 Codex 和 Claude Code 参数通过已安装版本 help 核对。
 
 已通过真实 Codex 任务验证接单、执行、测试与结果回写，已安装本机 launchd 服务。Notion 项目表与直接目录执行另有针对性测试。评论功能已实测读取真实 issue 评论和解析作者类型，Codex resume 与 Claude --resume 参数经本机 CLI help 核对，续聊进程调用通过模拟 CLI 子进程验证。尚未完成评论派发的真实双 Agent 跨轮闭环、Claude 真实闭环、后台 MCP/技能/OpenViking 全面验证、第二台机器及 systemd 验收。
+
+agy 1.5.20 已在 Mac 的临时 launchd 作业中通过只读派单、同会话续聊和权限拒绝测试，测试使用真实 CLI 和模拟 Notion 回写。Linux 路由由模拟平台测试覆盖。Codex 与 Claude Code 的本机只读 CLI 回归均通过。正式看板的 agy 闭环在部署后验收。
 
 Notion 接口依据：[数据源查询](https://developers.notion.com/reference/query-a-data-source)、[追加结果块](https://developers.notion.com/reference/patch-block-children)、[数据源 schema](https://developers.notion.com/reference/update-a-data-source)。

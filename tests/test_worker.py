@@ -203,6 +203,115 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
 
+    async def test_agy_mac_assignment_and_comment_resume_through_runner(self):
+        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+        self.relation_project()
+        self.notion.body_text = "测试任务正文"
+        self.config.agent_guide_page_id = "guide"
+        self.config.agents["agy"] = {"command": str(self.root / "mock-agy"),
+                                    "proxy_env": {"HTTPS_PROXY": "socks5://localhost:17890"},
+                                    "permissions": {"ask": ["command(git push)"]}}
+        script = Path(self.config.agents["agy"]["command"])
+        script.write_text("""#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+assert args[:3] == ["--mode", "auto", "--sandbox"]
+settings = json.loads(args[args.index("--settings") + 1])
+assert settings["enableTerminalSandbox"] is True
+assert settings["allowNonWorkspaceAccess"] is False
+assert settings["permissions"] == {"ask": ["command(git push)"]}
+for flag in ["--input-format", "--output-format"]:
+    assert args[args.index(flag) + 1] == "stream-json"
+assert os.environ["HTTPS_PROXY"] == "socks5://localhost:17890"
+assert "NOTION_TOKEN" not in os.environ
+message, = map(json.loads, sys.stdin)
+assert message["event"] == "user"
+prompt = message["message"]["content"]
+for section in ["工作空间使用说明", "本项目指令", "项目指令", "测试任务正文"]:
+    assert section in prompt and all(section not in arg for arg in args)
+sid = "original-agy"
+if "--conversation" in args:
+    assert args[args.index("--conversation") + 1] == sid
+    assert "本次用户评论" in prompt and "@AGY 继续验证" in prompt
+    assert "初次结果" in prompt
+    answer = "续聊结果"
+else:
+    answer = "初次结果"
+outcome = {"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""}
+print(json.dumps({"event": "init", "conversation_id": sid}))
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": sid,
+                  "response": answer + "\\n" + json.dumps(outcome)}}))
+""")
+        script.chmod(0o700)
+        worker = Worker(self.config, self.notion, self.store)
+        with patch("notion_agent.config.platform", "darwin"), patch.dict(os.environ, {"NOTION_TOKEN": "board-token"}):
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+            self.incoming("@AGY 继续验证")
+            await worker.scan()
+        original, resumed = self.store.all()
+        self.assertEqual(resumed["resume_session_id"], original["session_id"])
+        self.assertEqual(resumed["session_id"], original["session_id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertIn("续聊结果", self.notion.comments.values())
+        self.assertIn("agy", self.notion.comment_names.values())
+
+    async def test_agy_permission_denial_overrides_exit_zero_and_positive_verdict(self):
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "agy"
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
+        verdict = {"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""}
+        async def denied_runner(config, run, store):
+            path = Path(run["run_dir"]) / "events.jsonl"
+            tool_error = {"type": "TOOL_ERROR", "message": 'permission check failed for command "pwd": Permission denied'}
+            events = [
+                {"event": "init", "conversation_id": "agy-denied"},
+                {"event": "step_update", "step_update": {"step_type": "tool", "state": "ERROR",
+                 "tool_info": {"name": "run_command", "error": tool_error}}},
+                {"event": "result", "result": {"status": "SUCCESS", "response": "完成\n" + json.dumps(verdict)}},
+            ]
+            path.write_text("\n".join(map(json.dumps, events)))
+            run.update(exit_code=0, **parse_events(path, "agy"))
+
+        with patch("notion_agent.config.platform", "darwin"):
+            await Worker(self.config, self.notion, self.store, denied_runner).scan()
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertTrue(self.store.all()[0]["permission_denied"])
+        self.assertTrue(any("权限被拒绝或跳过" in comment for comment in self.notion.comments.values()))
+
+    async def test_agy_refuses_to_replace_a_resume_session(self):
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "agy"
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
+        async def runner(config, run, store):
+            await self.fake_runner(config, run, store)
+            if self.calls == 2:
+                run["session_id"] = "unexpected-session"
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+        with patch("notion_agent.config.platform", "darwin"):
+            await worker.scan()
+            self.incoming("@agy 继续")
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "状态"), "需处理")
+            self.incoming("@agy 再试一次", "retry")
+            await worker.scan()
+        original, failed, retried = self.store.all()
+        self.assertIsNone(failed["session_id"])
+        self.assertEqual(retried["resume_session_id"], original["session_id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+
+    async def test_linux_leaves_agy_card_and_mention_untouched(self):
+        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+        self.relation_project()
+        self.config.agents["agy"] = {"command": "/usr/bin/true", "enabled": True}
+        self.incoming("@agy 继续")
+        with patch("notion_agent.config.platform", "linux"):
+            result = await self.worker().scan()
+        self.assertIn("macOS", result[0]["reason"])
+        self.assertEqual(value(self.notion.p, "状态"), "待办")
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.notion.writes or self.notion.comments or self.store.all())
+
     async def delegate(self, config, run, store):
         await self.fake_runner(config, run, store)
         target = "@claude" if run["agent"] == "Codex" else "@codex"
@@ -1605,6 +1714,49 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(mentioned_agents("@Codex 修复；@CLAUDE CODE review，@claude 再看"), ["Codex", "Claude Code"])
         self.assertEqual(mentioned_agents("a@codex.example @codextra @claude-bot @@codex"), [])
         self.assertEqual(mentioned_agents("请@codex修复，@claude检查"), ["Codex", "Claude Code"])
+        self.assertEqual(mentioned_agents("a@agy.example @agy-bot @AGY 请检查 @agy"), ["agy"])
+
+    def test_agy_proxy_configuration_only_reaches_agy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            data = initial()
+            data["agents"]["agy"] = {"command": "/usr/bin/agy", "proxy_env": {"HTTPS_PROXY": "local-proxy"}}
+            save(data, path)
+            config = load(path)
+            with patch.dict(os.environ, {"NOTION_TOKEN": "secret"}, clear=True):
+                for agent in ("agy", "Codex", "Claude Code"):
+                    env = child_environment(config, agent, config.agents["agy"])
+                    self.assertEqual(env.get("HTTPS_PROXY"), "local-proxy" if agent == "agy" else None)
+                    self.assertNotIn("NOTION_TOKEN", env)
+                self.assertNotIn("HTTPS_PROXY", os.environ)
+            data["agents"]["agy"]["proxy_env"]["PATH"] = "other"
+            save(data, path)
+            with self.assertRaisesRegex(ValueError, "agy proxy_env"):
+                load(path)
+
+    def test_agy_checks_permission_signals_and_final_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events = Path(directory) / "events.jsonl"
+            stderr = events.with_name("stderr.log")
+            init = {"event": "init", "conversation_id": "session"}
+            final = {"status": "SUCCESS", "conversation_id": "session", "response": "Discuss permission denied."}
+            for changes, diagnostic, success, denied in (
+                ({}, "", True, False),
+                ({"denied_actions": [{"action": "command"}]}, "", False, True),
+                ({}, 'jetski: a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.', False, True),
+                ({"status": "ERROR", "error": "connection failed"}, "", False, False),
+                ({"conversation_id": "different"}, "", False, False),
+            ):
+                with self.subTest(changes=changes, diagnostic=diagnostic):
+                    events.write_text("\n".join(map(json.dumps, [init, {"event": "result", "result": {**final, **changes}}])))
+                    stderr.write_text(diagnostic)
+                    result = parse_events(events, "agy")
+                    self.assertEqual(result["protocol_success"], success)
+                    self.assertEqual(result["permission_denied"], denied)
+                    if changes.get("status") == "ERROR":
+                        self.assertIn("connection failed", result["protocol_error"])
+            events.write_text(json.dumps(init))
+            self.assertIn("未返回有效的最终结果", parse_events(events, "agy")["protocol_error"])
 
     def test_resume_commands_use_exact_session_without_last_or_fork(self):
         with tempfile.TemporaryDirectory() as directory:

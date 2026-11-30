@@ -7,6 +7,9 @@ import signal
 import subprocess
 from pathlib import Path
 
+from . import agy
+from .config import agent_supported
+
 
 def process_stamp(pid):
     try:
@@ -33,14 +36,21 @@ def process_alive(run):
         return True
 
 
-def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False):
-    args = list(settings.get("args", []))
+def task_instructions(run_dir):
     instructions_file = run_dir / "project-instructions.txt"
     instructions = instructions_file.read_text() if instructions_file.exists() else ""
     guide_file = run_dir / "workspace-guide.txt"
     guide = guide_file.read_text() if guide_file.exists() else ""
     if guide.strip():
-        instructions = "工作空间使用说明：\n" + guide + "\n\n本项目指令：\n" + instructions
+        return "工作空间使用说明：\n" + guide + "\n\n本项目指令：\n" + instructions
+    return instructions
+
+
+def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False):
+    if agent_name == "agy":
+        return agy.command(settings, session_id)
+    args = list(settings.get("args", []))
+    instructions = task_instructions(run_dir)
     if agent_name == "Codex":
         if disable_memory:
             args.extend(["--disable", "plugins", "--disable", "hooks", "--disable", "memories"])
@@ -59,29 +69,37 @@ def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=Fa
     return [settings["command"], "--print", *args, *resume, "--output-format", "stream-json", "--verbose"]
 
 
-def child_environment(config):
+def child_environment(config, agent=None, settings=None):
     env = os.environ.copy()
+    if agent == "agy" and settings:
+        env.update(settings.get("proxy_env", {}))
     # New task sessions must not inherit the caller's conversation identity or board secret.
     for key in (config.token_env, "CODEX_THREAD_ID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):
         env.pop(key, None)
     return env
 
 
+def json_events(path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
 def parse_events(path, agent):
+    events = json_events(path)
+    if agent == "agy":
+        return agy.parse_events(events, path.with_name("stderr.log"))
     session = None
     final = ""
     success = False
     problems = []
     denied = False
-    with path.open() as stream:
-        lines = stream.readlines()
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(event, dict):
-            continue
+    for event in events:
         kind = event.get("type")
         if agent == "Codex":
             if kind == "thread.started":
@@ -108,15 +126,21 @@ def parse_events(path, agent):
 
 async def execute(config, run, store):
     run_dir = Path(run["run_dir"])
+    agent = run["agent"]
+    settings = run["agent_settings"]
+    if not agent_supported(agent):
+        raise ValueError("agy 仅在 macOS 启用")
     prompt = (run_dir / "prompt.txt").read_text()
-    argv = command(run["agent"], run["agent_settings"], run_dir, run.get("resume_session_id"),
+    if agent == "agy":
+        prompt = agy.stdin(prompt, task_instructions(run_dir))
+    argv = command(agent, settings, run_dir, run.get("resume_session_id"),
                    disable_memory=run.get("snapshot", {}).get("disable_memory", False))
     with (run_dir / "events.jsonl").open("w") as stdout, (run_dir / "stderr.log").open("w") as stderr:
         # Persist the uncertainty window before process creation. Recovery never starts it twice.
         run["phase"] = "spawning"
         store.put(run)
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            *argv, cwd=run["workspace"], env=child_environment(config),
+            *argv, cwd=run["workspace"], env=child_environment(config, agent, settings),
             stdin=asyncio.subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=True))
         cancelled_during_spawn = False
         try:

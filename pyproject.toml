@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "notion-agent-server"
 version = "0.1.0"
-description = "Notion board worker for local Codex and Claude Code"
+description = "Notion board worker for local Codex, Claude Code and agy"
 requires-python = ">=3.11"
 dependencies = []
 
