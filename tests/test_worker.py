@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from notion_agent import cli
 from notion_agent.config import initial, load, save
+from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
                                  ExecutionWriteUncertain, rich, text_of, value)
 from notion_agent.runners import command, execute, parse_events, child_environment
@@ -38,6 +39,8 @@ class FakeNotion:
         self.p = p
         self.extra_pages = {}
         self.blocks = {}
+        self.page_blocks = {}
+        self._block_seq = 0
         self.comments = {}
         self.comment_names = {}
         self.fail_delivery_once = False
@@ -141,6 +144,64 @@ class FakeNotion:
 
     async def post_comment_async(self, *args, **kwargs):
         return self.post_comment(*args, **kwargs)
+
+    def _materialize_blocks(self, parent_id, nodes):
+        bucket = self.page_blocks.setdefault(parent_id, [])
+        created = []
+        for node in nodes:
+            self._block_seq += 1
+            bid = f"blk-{self._block_seq}"
+            sub = node.get("_children")
+            kind = node["type"]
+            body = copy.deepcopy(node[kind])
+            inline_kids = body.pop("children", None)
+            blk = {"object": "block", "id": bid, "type": kind, kind: body, "has_children": bool(sub or inline_kids)}
+            bucket.append(blk)
+            created.append(bid)
+            if inline_kids:
+                self._materialize_blocks(bid, inline_kids)
+            if sub:
+                self._materialize_blocks(bid, sub)
+        return created
+
+    def ensure_timeline_section(self, page_id):
+        for blk in self.page_blocks.get(page_id, []):
+            if blk["type"] == "heading_2":
+                return blk["id"]
+        return self._materialize_blocks(
+            page_id, [heading_block(2, TIMELINE_SECTION_TITLE, toggleable=True)]
+        )[0]
+
+    def append_timeline_entry(self, section_id, author, meta, text, operation, persist):
+        if operation.get("written"):
+            return
+        if "entry_id" not in operation:
+            operation["entry_id"] = self._materialize_blocks(
+                section_id, [timeline_entry_block(author, meta, text)]
+            )[0]
+            persist()
+        if self.fail_delivery_once and author != "用户":
+            self.fail_delivery_once = False
+            raise NotionError("timeline response lost")
+        operation["written"] = True
+        persist()
+
+    def timeline_text(self, page_id="page-1"):
+        def walk(parent_id):
+            parts = []
+            for blk in self.page_blocks.get(parent_id, []):
+                kind = blk["type"]
+                data = blk.get(kind, {})
+                if kind == "table_row":
+                    parts.append(" | ".join(text_of(c) for c in data.get("cells", [])))
+                else:
+                    t = text_of(data.get("rich_text", []))
+                    if t:
+                        parts.append(t)
+                if blk["id"] in self.page_blocks:
+                    parts.extend(walk(blk["id"]))
+            return parts
+        return "\n".join(walk(page_id))
 
 
 class RemoteCommentNotion(FakeNotion):
@@ -277,7 +338,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
         self.assertEqual(resumed["resume_session_id"], original["session_id"])
         self.assertEqual(resumed["session_id"], original["session_id"])
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
-        self.assertIn("续聊结果", self.notion.comments.values())
+        self.assertIn("续聊结果", self.notion.timeline_text())
         self.assertIn("agy", self.notion.comment_names.values())
 
     async def test_agy_permission_denial_overrides_exit_zero_and_positive_verdict(self):
@@ -300,7 +361,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
             await Worker(self.config, self.notion, self.store, denied_runner).scan()
         self.assertEqual(value(self.notion.p, "状态"), "需处理")
         self.assertTrue(self.store.all()[0]["permission_denied"])
-        self.assertTrue(any("权限被拒绝或跳过" in comment for comment in self.notion.comments.values()))
+        self.assertIn("权限被拒绝或跳过", self.notion.timeline_text())
 
     async def test_agy_refuses_to_replace_a_resume_session(self):
         self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "agy"
@@ -407,7 +468,8 @@ else:
         for _ in range(4):
             await Worker(self.config, self.notion, self.store, research).scan()
         self.assertEqual([r["agent"] for r in self.store.all()], ["Claude Code", "Codex"])
-        self.assertIn("自动派单 · Codex", "".join(self.notion.comments.values()))
+        self.assertIn("自动派单", self.notion.timeline_text())
+        self.assertIn("Codex", self.notion.timeline_text())
 
     async def test_unlimited_handoffs_allow_manual_dual_mentions_in_order(self):
         self.enable_claude()
@@ -473,7 +535,7 @@ else:
         for _ in range(4):
             await worker.scan()
         self.assertEqual(self.calls, 2)
-        self.assertIn("自动派单失败：会话无法恢复", "".join(self.notion.comments.values()))
+        self.assertIn("自动派单失败：会话无法恢复", self.notion.timeline_text())
 
     async def test_callback_also_checks_checkbox(self):
         self.enable_claude()
@@ -611,7 +673,7 @@ else:
         self.assertEqual(self.calls, 2)
         for card in ("page-1", "page-2"):
             self.assertEqual(value(self.notion.card(card), "状态"), "待我验收")
-        self.assertEqual(list(self.notion.comments.values()).count("结论：通过。"), 2)
+            self.assertIn("结论：通过。", self.notion.timeline_text(card))
         self.assertFalse(self.store.all(active=True))
         runs = [r["id"] for r in self.store.all()]
         pending = self.store.pending_stats()
@@ -656,7 +718,7 @@ else:
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "待我验收")
         lost = self.assert_delivery_pending(lost["id"])
         self.assertIn("结论：通过", lost["answer"])
-        self.assertEqual(lost["reply_chunks"], ["结论：通过。"])
+        self.assertEqual(lost["timeline_answer"], "结论：通过。")
         self.assertEqual(lost["delivery_attempts"], 2)
         return worker, lost
 
@@ -673,7 +735,8 @@ else:
         worker, lost = await self.lose_card_after_execution(lambda: self.notion.p.update(in_trash=True))
         self.assertIn("回收站", lost["delivery_error"])
         # Only page-2 received a reply; the trashed card keeps its status untouched.
-        self.assertEqual(list(self.notion.comments.values()).count("结论：通过。"), 1)
+        self.assertIn("结论：通过。", self.notion.timeline_text("page-2"))
+        self.assertEqual(self.notion.timeline_text("page-1"), "")
         self.assertEqual(value(self.notion.p, "状态"), "执行中")
         self.notion.p["in_trash"] = False
         await worker.scan()
@@ -703,7 +766,7 @@ else:
         self.assertEqual(self.calls, 1)
         self.assertEqual(len(self.notion.posts), 2)
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
-        self.assertEqual(self.store.get(run["id"])["comment_operations"]["reply-0"]["comment_id"], "remote-2")
+        self.assertEqual(self.store.get(run["id"])["comment_operations"]["reply-notice"]["comment_id"], "remote-2")
 
     async def test_users_me_failure_does_not_prevent_mock_cli_start_or_delivery(self):
         self.notion = RemoteCommentNotion(page(agent="Claude Code"))
@@ -748,8 +811,9 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(run["session_id"], "claude-session")
         self.assertIsNone(run["resume_session_id"])
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertIn("已验证。", self.notion.timeline_text())
         self.assertCountEqual([text_of(body["rich_text"]) for _, body in self.notion.posts],
-                              ["Claude Code 开始处理这个任务。", "已验证。"])
+                              ["Claude Code 开始处理这个任务。", "已将回复写入正文「对话记录」。"])
         self.assertTrue(all(body["discussion_id"] == "human-thread" for _, body in self.notion.posts))
 
     async def test_slow_claim_notice_does_not_block_running_or_delivering_either_project(self):
@@ -785,7 +849,9 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             await asyncio.wait_for(asyncio.gather(*(job for _, job in list(worker.jobs.values()))), 2)
             self.assertEqual(self.calls, 2)
             self.assertTrue(all(run["phase"] == "complete" for run in self.store.all()))
-            self.assertTrue(all(text_of(body["rich_text"]) == "结论：通过。" for _, body in self.notion.posts))
+            self.assertTrue(all(text_of(body["rich_text"]) == "已将回复写入正文「对话记录」。" for _, body in self.notion.posts))
+            self.assertIn("结论：通过。", self.notion.timeline_text("page-1"))
+            self.assertIn("结论：通过。", self.notion.timeline_text("page-2"))
             self.assertFalse(worker.claim_notice_task.done())
         finally:
             release_notice.set()
@@ -870,7 +936,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         await self.notice_first_worker().once()
         run = self.assert_delivery_pending()
         self.assertIsNone(run.get("discussion_id"))
-        self.assertIsNone(run["comment_operations"]["reply-0"]["discussion_id"])
+        self.assertIsNone(run["comment_operations"]["reply-notice"]["discussion_id"])
 
         self.notion.remote.extend(self.notion.hidden)
         self.restart()
@@ -881,7 +947,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(run["phase"], "complete")
         self.assertEqual(run["discussion_id"], "thread-2")
         self.assertEqual(run["comment_operations"]["claim"]["comment_id"], "remote-1")
-        self.assertEqual(run["comment_operations"]["reply-0"]["comment_id"], "remote-2")
+        self.assertEqual(run["comment_operations"]["reply-notice"]["comment_id"], "remote-2")
         self.assertEqual(len(self.notion.posts), 2)
         self.assertEqual(self.calls, 1)
 
@@ -1104,7 +1170,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
     async def test_person_attributed_service_reply_never_triggers_after_restart(self):
         await self.worker().scan()
         run = self.store.all()[0]
-        reply_id = run["comment_operations"]["reply-0"]["comment_id"]
+        reply_id = run["comment_operations"]["reply-notice"]["comment_id"]
         self.incoming("用 @codex 继续", reply_id)
         self.store.db.close()
         self.store = Store(self.config.state_dir)
@@ -1217,11 +1283,11 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(failed["target_status"], "需处理")
         self.assertNotIn("pid", failed)
         self.assertNotIn("session_id", failed)
-        notice, = failed["reply_chunks"]
+        notice = failed["timeline_answer"]
         self.assertIn("Agent 尚未启动", notice)
         self.assertIn("启动 Agent CLI", notice)
         self.assertIn("新增评论", notice)
-        self.assertIn(notice, self.notion.comments.values())
+        self.assertIn(notice, self.notion.timeline_text())
         self.assertNotIn("需要你确认", notice)
 
         self.incoming("@codex 修好配置后重试")
@@ -1304,7 +1370,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             before["properties"][name] = self.notion.p["properties"][name]
         self.assertEqual(self.notion.p, before)
         self.assertEqual(self.notion.p["properties"]["执行次数"]["number"], 2)
-        self.assertIn("review 失败，请检查权限", self.notion.comments.values())
+        self.assertIn("review 失败，请检查权限", self.notion.timeline_text())
 
     async def test_timing_write_response_loss_does_not_double_count_or_rerun(self):
         original = self.notion.update_timings
@@ -1660,11 +1726,12 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
     async def test_conversation_has_only_readable_content_and_summary(self):
         await self.notice_first_worker().once()
         messages = list(self.notion.comments.values())
-        self.assertEqual(messages, ["Codex 开始处理这个任务。", "结论：通过。"])
+        self.assertEqual(messages, ["Codex 开始处理这个任务。", "已将回复写入正文「对话记录」。"])
         self.assertEqual(list(self.notion.comment_names.values()), ["调度程序", "Codex"])
+        self.assertIn("结论：通过。", self.notion.timeline_text())
         summary = value(self.notion.p, "运行摘要")
         self.assertEqual(summary, "已完成，等你验收。")
-        self.assertNotIn(self.store.all()[0]["id"], "\n".join(messages) + summary)
+        self.assertNotIn(self.store.all()[0]["id"], "\n".join(messages) + self.notion.timeline_text() + summary)
         self.assertFalse(self.notion.blocks)
 
     async def test_claude_answer_is_signed_as_claude(self):

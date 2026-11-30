@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
+
 
 class NotionError(RuntimeError):
     pass
@@ -22,6 +24,10 @@ class NotionRequestRejected(NotionError):
 
 class CommentWriteUncertain(NotionError):
     """An attempted comment cannot yet be reconciled; never append blindly."""
+
+
+class TimelineWriteUncertain(NotionError):
+    """An attempted page-body timeline write cannot yet be reconciled; never append blindly."""
 
 
 class ExecutionWriteUncertain(NotionError):
@@ -37,6 +43,19 @@ def rich(text):
 
 def text_of(items):
     return "".join(x.get("plain_text", x.get("text", {}).get("content", "")) for x in items)
+
+
+def same_timeline_block(actual, expected):
+    kind = expected["type"]
+    if actual["type"] != kind:
+        return False
+    data, target = actual[kind], expected[kind]
+    return (
+        text_of(data.get("rich_text", [])) == text_of(target.get("rich_text", []))
+        and [text_of(cell) for cell in data.get("cells", [])] == [text_of(cell) for cell in target.get("cells", [])]
+        and all(data.get(key) == target[key] for key in ("is_toggleable", "color", "checked", "language", "table_width")
+                if key in target)
+    )
 
 
 def value(page, name):
@@ -87,7 +106,7 @@ class Notion:
             req = urllib.request.Request("https://api.notion.com/v1/" + path,
                 data=json.dumps(body).encode() if body is not None else None,
                 headers={"Authorization": "Bearer " + self.token,
-                         "Notion-Version": "2025-09-03", "Content-Type": "application/json"}, method=method)
+                         "Notion-Version": "2026-03-11", "Content-Type": "application/json"}, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=30) as response:
                     return json.load(response)
@@ -327,7 +346,7 @@ class Notion:
             cursor = result["next_cursor"]
 
     def body(self, page_id):
-        supported = {"paragraph", "heading_1", "heading_2", "heading_3", "bulleted_list_item", "numbered_list_item",
+        supported = {"paragraph", "heading_1", "heading_2", "heading_3", "heading_4", "bulleted_list_item", "numbered_list_item",
                      "to_do", "toggle", "quote", "callout", "code", "table_row", "table", "column", "column_list", "divider", "bookmark", "link_preview", "link_to_page"}
         budget = [2000]
         def walk(block_id, depth=0):
@@ -341,6 +360,8 @@ class Notion:
                 kind = block["type"]
                 data = block.get(kind, {})
                 text = text_of(data.get("rich_text", []))
+                if depth == 0 and self.is_timeline_section(block):
+                    continue
                 if kind == "toggle" and text.startswith("Agent result · "):
                     continue
                 if kind not in supported:
@@ -358,6 +379,99 @@ class Notion:
                     lines.extend(walk(block["id"], depth + 1))
             return lines
         return "\n".join(walk(page_id)).strip()
+
+    def append_blocks(self, parent_id, blocks, *, resume=False):
+        existing = list(self.children(parent_id)) if resume else []
+        if len(existing) > len(blocks) or any(
+            not same_timeline_block(actual, expected) for actual, expected in zip(existing, blocks)
+        ):
+            raise TimelineWriteUncertain("回复区块与待写入内容不一致，请人工核对")
+        for actual, expected in zip(existing, blocks):
+            sub = expected.get("_children") or expected[expected["type"]].get("children")
+            if sub:
+                self.append_blocks(actual["id"], sub, resume=True)
+
+        created_ids = [block["id"] for block in existing]
+        for start in range(len(existing), len(blocks), 50):
+            chunk = blocks[start:start + 50]
+            payload = []
+            deferred = []
+            for node in chunk:
+                sub = node.get("_children")
+                clean = {k: v for k, v in node.items() if k != "_children"}
+                # Inline leaf children when they fit within one request's nesting limit.
+                if (sub and len(sub) <= 50
+                        and all("_children" not in child and child.get("type") != "table" for child in sub)):
+                    kind = clean["type"]
+                    clean = {**clean, kind: {**clean[kind], "children": sub}}
+                    deferred.append(None)
+                else:
+                    deferred.append(sub)
+                payload.append(clean)
+            result = self.request("PATCH", f"blocks/{parent_id}/children", {"children": payload})
+            added = result["results"]
+            if len(added) != len(chunk):
+                raise TimelineWriteUncertain("Notion 返回的区块数与请求不一致")
+            for blk, sub in zip(added, deferred):
+                created_ids.append(blk["id"])
+                if sub:
+                    self.append_blocks(blk["id"], sub)
+        return created_ids
+
+    def timeline_author_id(self):
+        if not hasattr(self, "_timeline_author"):
+            self._timeline_author = self.request("GET", "users/me")["id"]
+        return self._timeline_author
+
+    def is_timeline_section(self, block):
+        data = block.get("heading_2", {})
+        return (block["type"] == "heading_2" and data.get("is_toggleable") is True
+                and text_of(data.get("rich_text", [])) == TIMELINE_SECTION_TITLE
+                and block.get("created_by", {}).get("id") == self.timeline_author_id())
+
+    def ensure_timeline_section(self, page_id):
+        for block in self.children(page_id):
+            if self.is_timeline_section(block):
+                return block["id"]
+        self.timeline_author_id()
+        return self.append_blocks(page_id, [heading_block(2, TIMELINE_SECTION_TITLE, toggleable=True)])[0]
+
+    def append_timeline_entry(self, section_id, author, meta, text, operation, persist):
+        if operation.get("written"):
+            return
+        entry = timeline_entry_block(author, meta, text)
+        contents = entry.pop("_children")
+        # Create the heading and metadata together so a lost receipt can be matched remotely.
+        if "entry_id" not in operation:
+            candidates = [block for block in self.children(section_id)
+                          if same_timeline_block(block, entry)
+                          and block.get("created_by", {}).get("id") == self.timeline_author_id()]
+            if "entry_baseline" in operation:
+                matches = []
+                for block in candidates:
+                    if block["id"] not in operation["entry_baseline"]:
+                        first = next(self.children(block["id"]), None)
+                        if first and same_timeline_block(first, contents[0]):
+                            matches.append(block["id"])
+                if len(matches) != 1:
+                    raise TimelineWriteUncertain("回复折叠块未能唯一确认，请人工核对")
+                entry_id = matches[0]
+            else:
+                operation["entry_baseline"] = [block["id"] for block in candidates]
+                persist()
+                entry["heading_4"]["children"] = contents[:1]
+                try:
+                    entry_id = self.append_blocks(section_id, [entry])[0]
+                except NotionRequestRejected:
+                    operation.pop("entry_baseline")
+                    persist()
+                    raise
+            operation["entry_id"] = entry_id
+            operation.pop("entry_baseline")
+            persist()
+        self.append_blocks(operation["entry_id"], contents, resume=True)
+        operation["written"] = True
+        persist()
 
     def update(self, page_id, *, status=None, run_id=None, summary=None):
         props = {}

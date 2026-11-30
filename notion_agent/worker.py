@@ -30,6 +30,28 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def format_timeline_time(iso_text):
+    if not iso_text:
+        return datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        dt = datetime.fromisoformat(iso_text.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(iso_text)[:16]
+
+
+def timeline_stage_label(run, *, succeeded):
+    if automatic := run.get("automatic"):
+        label = "自动" + automatic["kind"]
+        return label if succeeded else f"{label} · 需处理"
+    if run.get("trigger"):
+        ok = succeeded and (not run.get("primary", True) or run.get("target_status") == "待我验收")
+        return "续聊回复" if ok else "续聊回复 · 需处理"
+    return "首轮交付" if run.get("target_status") == "待我验收" else "首轮回复 · 需处理"
+
+
 def no_session_created(run):
     if (any(run.get(key) for key in ("session_id", "resume_session_id", "pid", "process_stamp", "command",
                                      "answer", "protocol_success", "protocol_error"))
@@ -38,7 +60,7 @@ def no_session_created(run):
     if run.get("prelaunch_failure"):
         return True
     # Older workers sealed this exact notice error before calling the runner.
-    return (run.get("delivery_format") == "conversation" and run.get("target_status") == "需处理"
+    return (run.get("delivery_format") in ("conversation", "page_timeline") and run.get("target_status") == "需处理"
             and "claim" in run.get("comment_operations", {})
             and (run.get("error") or "").startswith(("NotionError: Notion GET users/me: ",
                                                       "NotionRequestRejected: Notion GET users/me: ")))
@@ -336,7 +358,7 @@ class Worker:
                   f"测试：{verdict.get('tests', '未报告')}\n限制：{verdict.get('limitations', '')}\n\n"
                   + (run.get("answer") or "没有最终回答，请查看本机日志。"))
         run["chunks"] = [report[i:i + 54000] for i in range(0, len(report), 54000)]
-        if run.get("delivery_format") == "conversation":
+        if run.get("delivery_format") in ("conversation", "page_timeline"):
             answer = readable_answer(run.get("answer", "")) or "这次没能完成任务，需要你确认后再继续。"
             if step := run.get("prelaunch_failure"):
                 answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
@@ -345,15 +367,36 @@ class Worker:
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
             run["actions"] = [action for action in delegation_request(run, answer)
                               if agent_supported(action["agent"])] if succeeded else []
-            if automatic := run.get("automatic"):
-                label = "自动" + automatic["kind"]
-                answer = label + " · " + run["agent"] + "\n\n" + answer
-                if not succeeded and not run.get("prelaunch_failure"):
+            automatic = run.get("automatic")
+            if run.get("delivery_format") == "conversation":
+                if automatic:
+                    label = "自动" + automatic["kind"]
+                    answer = label + " · " + run["agent"] + "\n\n" + answer
+                    if not succeeded and not run.get("prelaunch_failure"):
+                        reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
+                        answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
+                elif run["agent"] == "agy" and run.get("permission_denied"):
+                    answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
+                run["reply_chunks"] = [answer[i:i + 18000] for i in range(0, len(answer), 18000)]
+            else:
+                if automatic and not succeeded and not run.get("prelaunch_failure"):
+                    label = "自动" + automatic["kind"]
                     reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
                     answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
-            elif run["agent"] == "agy" and run.get("permission_denied"):
-                answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
-            run["reply_chunks"] = [answer[i:i + 18000] for i in range(0, len(answer), 18000)]
+                elif not automatic and run["agent"] == "agy" and run.get("permission_denied"):
+                    answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
+                run["timeline_answer"] = answer
+                run["timeline_meta"] = f"{format_timeline_time(run['ended_at'])} · {timeline_stage_label(run, succeeded=succeeded)}"
+                if step := run.get("prelaunch_failure"):
+                    run["reply_notice"] = f"Agent 尚未启动（{step}），详情已写入正文「对话记录」。"
+                elif automatic:
+                    label = "自动" + automatic["kind"]
+                    run["reply_notice"] = (f"{label}已完成，回复已写入正文「对话记录」。" if succeeded
+                                           else f"{label}未完成，详情已写入正文「对话记录」。")
+                elif run["target_status"] == "待我验收":
+                    run["reply_notice"] = "已将回复写入正文「对话记录」。"
+                else:
+                    run["reply_notice"] = "已将结果写入正文「对话记录」，需要你确认后再继续。"
         run.update(phase="delivering", sent_chunks=run.get("sent_chunks", {}))
         self.store.put(run, stats=self.execution_stats(run))
 
@@ -447,7 +490,10 @@ class Worker:
                 run.update(phase="hold", error="附属 Agent 执行期间路由变化，请人工对账")
                 self.store.put(run)
                 return
-            self.deliver_conversation(run)
+            if run.get("delivery_format") == "page_timeline":
+                self.deliver_timeline(run)
+            else:
+                self.deliver_conversation(run)
             return
         remote_id = value(page, "最近运行 ID")
         if remote_id != run["id"] or not self.route_matches(page, run):
@@ -457,6 +503,9 @@ class Worker:
         if value(page, "状态") not in ("执行中", run["target_status"]):
             run.update(phase="hold", error="Notion 状态被人工修改，保留本地交付，等待人工对账")
             self.store.put(run)
+            return
+        if run.get("delivery_format") == "page_timeline":
+            self.deliver_timeline(run)
             return
         if run.get("delivery_format") == "conversation":
             self.deliver_conversation(run)
@@ -528,7 +577,8 @@ class Worker:
                 raise NotionError("开工通知所属运行已变化")
             operations = current["comment_operations"]
             operations["claim"] = copy.deepcopy(operation)
-            if operation.get("remote_discussion_id") and not current.get("discussion_id") and "reply-0" not in operations:
+            if (operation.get("remote_discussion_id") and not current.get("discussion_id")
+                    and "reply-0" not in operations and "reply-notice" not in operations):
                 current["discussion_id"] = operation["remote_discussion_id"]
             self.store.put(current)
 
@@ -580,6 +630,61 @@ class Worker:
         self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
         self.complete(run)
         log.info("评论交付 %s -> %s", run["id"], run["target_status"])
+
+    def ensure_user_timeline_entry(self, run, section_id):
+        trigger = run.get("trigger")
+        if not trigger or run.get("automatic"):
+            return
+        key = f"timeline-user:{run['page_id']}:{trigger['id']}"
+        operation = self.store.metadata(key) or {}
+        if operation.get("written") or operation.get("block_id"):
+            return
+        ts = format_timeline_time(trigger.get("created_time") or run["started_at"])
+        meta = f"{ts} · 评论"
+        text = text_of(trigger.get("rich_text", [])).strip()
+        self.notion.append_timeline_entry(
+            section_id, "用户", meta, text, operation,
+            lambda: self.store.save_metadata(key, operation),
+        )
+
+    def deliver_timeline(self, run):
+        claim = run.get("comment_operations", {}).get("claim")
+        if claim is not None:
+            if not claim.get("comment_id"):
+                self.store.put(run, claim_notice=True)
+                self.schedule_claim_notices()
+            elif not run.get("discussion_id") and "reply-notice" not in run["comment_operations"]:
+                run["discussion_id"] = claim["remote_discussion_id"]
+        operation = run.setdefault("timeline_delivery", {})
+        if not operation.get("written"):
+            section_id = self.notion.ensure_timeline_section(run["page_id"])
+            self.ensure_user_timeline_entry(run, section_id)
+            self.notion.append_timeline_entry(
+                section_id, run["agent"], run["timeline_meta"], run["timeline_answer"],
+                operation, lambda: self.store.put(run),
+            )
+        if self.config.comments and run.get("reply_notice"):
+            discussion_id = run.get("discussion_id")
+            _, discussion_id = self.conversation_message(run, "reply-notice", run["reply_notice"], discussion_id)
+            run["discussion_id"] = discussion_id
+            self.store.put(run)
+        if not run.get("primary", True):
+            if not self.route_matches(self.notion.page(run["page_id"]), run):
+                run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
+                self.store.put(run)
+            else:
+                self.complete(run)
+            return
+        page = self.notion.page(run["page_id"])
+        if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
+                or value(page, "状态") not in ("执行中", run["target_status"])):
+            run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
+            self.store.put(run)
+            return
+        summary = "已完成，等你验收。" if run["target_status"] == "待我验收" else "任务需要你处理，请查看回复。"
+        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
+        self.complete(run)
+        log.info("正文交付 %s -> %s", run["id"], run["target_status"])
 
     def reject(self, page, reason):
         current = self.effective_page(self.notion.page(page["id"]))
@@ -692,7 +797,7 @@ class Worker:
                "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
                "agent": agent or snapshot["agent"], "agent_settings": self.config.agents[agent or snapshot["agent"]],
                "project_settings": project,
-               "run_dir": str(run_dir), "started_at": now(), "delivery_format": "conversation",
+               "run_dir": str(run_dir), "started_at": now(), "delivery_format": "page_timeline",
                "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide}, **prepared}
         run["execution_data_source_id"] = self.config.execution_data_source_id
         run["primary"] = primary
