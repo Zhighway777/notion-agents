@@ -183,7 +183,8 @@ def run(args):
                 if args.action == "run":
                     await worker.serve()
                 else:
-                    print(json.dumps(await worker.scan(dry_run=args.action == "dry-run"), ensure_ascii=False, indent=2))
+                    result = await worker.once() if args.action == "once" else await worker.scan(dry_run=True)
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
             except asyncio.CancelledError:
                 pass
         asyncio.run(work())

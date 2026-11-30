@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -144,11 +145,16 @@ async def execute(config, run, store):
             stdin=asyncio.subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=True))
         cancelled_during_spawn = False
         try:
-            proc = await asyncio.shield(spawning)
-        except asyncio.CancelledError:
-            # Complete the spawn handshake so shutdown can stop the actual process group.
-            proc = await spawning
-            cancelled_during_spawn = True
+            try:
+                proc = await asyncio.shield(spawning)
+            except asyncio.CancelledError:
+                # Complete the spawn handshake so shutdown can stop the actual process group.
+                proc = await spawning
+                cancelled_during_spawn = True
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ENOTDIR, errno.EISDIR):
+                run["prelaunch_failure"] = "启动 Agent CLI（请检查可执行文件和工作目录）"
+            raise
         run.update(phase="running", pid=proc.pid, process_stamp=process_stamp(proc.pid), command=argv)
         store.put(run)
         async def stop():

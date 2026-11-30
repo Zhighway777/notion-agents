@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 import time
 import urllib.error
 import urllib.parse
@@ -71,16 +74,20 @@ class Notion:
         self.parent_property = None
         self.source = data_source_id
         self.last_request = 0.0
+        self.request_lock = Lock()
 
     def request(self, method, path, body=None):
         """Retry reads/rate limits only. Ambiguous mutations reconcile on next scan."""
         for attempt in range(5):
-            time.sleep(max(0, 0.35 - (time.monotonic() - self.last_request)))
+            with self.request_lock:
+                current = time.monotonic()
+                slot = max(current, self.last_request + 0.35)
+                self.last_request = slot
+            time.sleep(slot - current)
             req = urllib.request.Request("https://api.notion.com/v1/" + path,
                 data=json.dumps(body).encode() if body is not None else None,
                 headers={"Authorization": "Bearer " + self.token,
                          "Notion-Version": "2025-09-03", "Content-Type": "application/json"}, method=method)
-            self.last_request = time.monotonic()
             try:
                 with urllib.request.urlopen(req, timeout=30) as response:
                     return json.load(response)
@@ -388,6 +395,35 @@ class Notion:
 
     def post_comment(self, page_id, message, operation, persist, discussion_id=None, display_name=None):
         """Keep idempotency receipts locally, without adding visible IDs to comments."""
+        with closing(self.comment_requests(page_id, message, operation, persist, discussion_id, display_name)) as steps:
+            try:
+                request = next(steps)
+                while True:
+                    try:
+                        response = self.request(*request)
+                    except Exception as error:
+                        request = steps.throw(error)
+                    else:
+                        request = steps.send(response)
+            except StopIteration as done:
+                return done.value
+
+    async def post_comment_async(self, page_id, message, operation, persist, discussion_id=None, display_name=None):
+        # The event loop still owns the operation and its SQLite writes. Only HTTP runs in a thread.
+        with closing(self.comment_requests(page_id, message, operation, persist, discussion_id, display_name)) as steps:
+            try:
+                request = next(steps)
+                while True:
+                    try:
+                        response = await asyncio.to_thread(self.request, *request)
+                    except Exception as error:
+                        request = steps.throw(error)
+                    else:
+                        request = steps.send(response)
+            except StopIteration as done:
+                return done.value
+
+    def comment_requests(self, page_id, message, operation, persist, discussion_id, display_name):
         if operation.get("comment_id"):
             return operation["comment_id"], operation["remote_discussion_id"]
         comments = []
@@ -396,13 +432,13 @@ class Notion:
             path = "comments?block_id=" + page_id
             if cursor:
                 path += "&start_cursor=" + urllib.parse.quote(cursor)
-            result = self.request("GET", path)
+            result = yield "GET", path
             comments.extend(result["results"])
             if not result.get("has_more"):
                 break
             cursor = result["next_cursor"]
         if "baseline_ids" not in operation:
-            me = self.request("GET", "users/me")
+            me = yield "GET", "users/me"
             owner = me.get("bot", {}).get("owner", {})
             actors = [me["id"]]
             if owner.get("type") == "user" and owner.get("user", {}).get("id"):
@@ -429,7 +465,14 @@ class Notion:
             payload = {**target, "rich_text": rich(message)}
             if display_name:
                 payload["display_name"] = {"type": "custom", "custom": {"name": display_name}}
-            result = self.request("POST", "comments", payload)
+            try:
+                result = yield "POST", "comments", payload
+            except NotionRequestRejected:
+                # A definite rejection permits a retry. Uncertain writes keep the reconciliation receipt.
+                operation.pop("attempted", None)
+                operation.pop("baseline_ids", None)
+                persist()
+                raise
         operation.update(comment_id=result["id"], remote_discussion_id=result["discussion_id"])
         persist()
         return result["id"], result["discussion_id"]

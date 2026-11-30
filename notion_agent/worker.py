@@ -30,6 +30,20 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def no_session_created(run):
+    if (any(run.get(key) for key in ("session_id", "resume_session_id", "pid", "process_stamp", "command",
+                                     "answer", "protocol_success", "protocol_error"))
+            or run.get("exit_code") is not None):
+        return False
+    if run.get("prelaunch_failure"):
+        return True
+    # Older workers sealed this exact notice error before calling the runner.
+    return (run.get("delivery_format") == "conversation" and run.get("target_status") == "需处理"
+            and "claim" in run.get("comment_operations", {})
+            and (run.get("error") or "").startswith(("NotionError: Notion GET users/me: ",
+                                                      "NotionRequestRejected: Notion GET users/me: ")))
+
+
 def checked(page, name):
     prop = page.get("properties", {}).get(name, {})
     return prop.get("type") == "checkbox" and prop.get("checkbox") is True
@@ -162,6 +176,7 @@ class Worker:
         self.store = store
         self.runner = runner
         self.jobs = {}
+        self.claim_notice_task = None
 
     def effective_page(self, page):
         """Overlay the three inheritable fields on a copy of the child."""
@@ -296,9 +311,11 @@ class Worker:
         return (value(page, "执行机器") == run["machine"] and assignee(page) == route_agent
                 and value(page, "项目") == run["snapshot"]["project"])
 
-    def seal(self, run, error=None):
+    def seal(self, run, error=None, *, prelaunch_failure=None):
         if error:
             run["error"] = error
+        if prelaunch_failure:
+            run["prelaunch_failure"] = prelaunch_failure
         session = run.get("session_id")
         verify_resume = run.get("automatic") and run.get("protocol_success")
         if run["agent"] == "agy":
@@ -321,7 +338,9 @@ class Worker:
         run["chunks"] = [report[i:i + 54000] for i in range(0, len(report), 54000)]
         if run.get("delivery_format") == "conversation":
             answer = readable_answer(run.get("answer", "")) or "这次没能完成任务，需要你确认后再继续。"
-            if run.get("error") and run.get("answer"):
+            if step := run.get("prelaunch_failure"):
+                answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
+            elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
             run["actions"] = [action for action in delegation_request(run, answer)
@@ -329,7 +348,7 @@ class Worker:
             if automatic := run.get("automatic"):
                 label = "自动" + automatic["kind"]
                 answer = label + " · " + run["agent"] + "\n\n" + answer
-                if not succeeded:
+                if not succeeded and not run.get("prelaunch_failure"):
                     reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
                     answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
             elif run["agent"] == "agy" and run.get("permission_denied"):
@@ -362,10 +381,14 @@ class Worker:
                         run.update(phase="hold", error="启动窗口崩溃，进程身份未知；检查本机进程后手动 resolve")
                         self.store.put(run)
                         continue
-                    event_file = Path(run["run_dir"]) / "events.jsonl"
-                    if event_file.exists():
-                        run.update(parse_events(event_file, run["agent"]))
-                    self.seal(run, "服务曾中断，未自动重跑；请检查原会话、日志及工作区")
+                    if run["phase"] == "claimed":
+                        step = run.get("prelaunch_failure") or "接单后的状态核对或本地启动准备"
+                        self.seal(run, "服务曾中断，未自动重跑", prelaunch_failure=step)
+                    else:
+                        event_file = Path(run["run_dir"]) / "events.jsonl"
+                        if event_file.exists():
+                            run.update(parse_events(event_file, run["agent"]))
+                        self.seal(run, "服务曾中断，未自动重跑；请检查原会话、日志及工作区")
                 if run["phase"] == "delivering":
                     self.try_deliver(run)
             except Exception as error:
@@ -468,17 +491,74 @@ class Worker:
                                        lambda: self.store.put(run), discussion_id,
                                        display_name="调度程序" if key == "claim" or key.startswith("stop-") else run["agent"])
 
+    def schedule_claim_notices(self):
+        if self.claim_notice_task is None or self.claim_notice_task.done():
+            due = self.store.claim_notices_due(now())
+            if due:
+                self.claim_notice_task = asyncio.create_task(self.flush_claim_notices(due))
+
+    def claim_notice_run(self, run_id):
+        run = self.jobs[run_id][0] if run_id in self.jobs else self.store.get(run_id)
+        if not run or run.get("resolution") or self.store.latest(run["page_id"])["id"] != run_id:
+            return None
+        return run
+
+    def check_claim_notice_route(self, run):
+        page = self.notion.page(run["page_id"])
+        return not (page.get("archived") or page.get("in_trash")) and self.route_matches(page, run)
+
+    async def send_claim_notice(self, run_id):
+        run = self.claim_notice_run(run_id)
+        if run is None:
+            self.store.claim_notice_done(run_id)
+            return
+        if run["phase"] == "hold":
+            return
+        if not await asyncio.to_thread(self.check_claim_notice_route, copy.deepcopy(run)):
+            raise NotionError("任务页不可用或路由已变化")
+        operation = copy.deepcopy(run["comment_operations"]["claim"])
+        # Preserve the target used for reconciliation even if the result opens its own thread.
+        discussion_id = operation.get("target_discussion_id",
+                                      operation.get("discussion_id", run.get("trigger", {}).get("discussion_id")))
+
+        def persist():
+            current = self.claim_notice_run(run_id)
+            # A newer run's identical notice must not become the receipt of an older attempt.
+            if not current or current["phase"] == "hold":
+                raise NotionError("开工通知所属运行已变化")
+            operations = current["comment_operations"]
+            operations["claim"] = copy.deepcopy(operation)
+            if operation.get("remote_discussion_id") and not current.get("discussion_id") and "reply-0" not in operations:
+                current["discussion_id"] = operation["remote_discussion_id"]
+            self.store.put(current)
+
+        await self.notion.post_comment_async(run["page_id"], f"{run['agent']} 开始处理这个任务。",
+                                            operation, persist, discussion_id, display_name="调度程序")
+        self.store.claim_notice_done(run_id)
+
+    async def flush_claim_notices(self, due):
+        for run_id in due:
+            try:
+                await self.send_claim_notice(run_id)
+            except Exception as error:
+                retry_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+                self.store.defer_claim_notice(run_id, retry_at.isoformat())
+                log.warning("开工通知 %s 待重试：%s: %s", run_id, type(error).__name__, error)
+
     def sync_execution(self, run):
         source = run.get("execution_data_source_id", self.config.execution_data_source_id)
         if source:
             self.notion.sync_execution(source, run, lambda: self.store.put(run))
 
     def deliver_conversation(self, run):
+        claim = run.get("comment_operations", {}).get("claim")
+        if claim is not None:
+            if not claim.get("comment_id"):
+                self.store.put(run, claim_notice=True)
+                self.schedule_claim_notices()
+            elif not run.get("discussion_id") and "reply-0" not in run["comment_operations"]:
+                run["discussion_id"] = claim["remote_discussion_id"]
         discussion_id = run.get("discussion_id")
-        if not discussion_id and "claim" in run.get("comment_operations", {}):
-            _, discussion_id = self.conversation_message(run, "claim", f"{run['agent']} 开始处理这个任务。")
-            run["discussion_id"] = discussion_id
-            self.store.put(run)
         for index, chunk in enumerate(run["reply_chunks"]):
             _, discussion_id = self.conversation_message(run, f"reply-{index}", chunk, discussion_id)
             run["discussion_id"] = discussion_id
@@ -554,7 +634,8 @@ class Worker:
                 raise ValueError("项目路由或目录已变化")
             if not snapshot["delegation_allowed"]:
                 raise ValueError("此卡已关闭转派")
-        previous = next((r for r in reversed(history) if r["agent"] == agent), None) if trigger else None
+        previous = next((r for r in reversed(history) if r["agent"] == agent and not no_session_created(r)),
+                        None) if trigger else None
         if automatic and automatic["kind"] == "续跑":
             previous = self.store.get(automatic["origin"])
             if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != agent:
@@ -634,44 +715,51 @@ class Worker:
             except NotionError:
                 # For an automatic claim, a matching remote receipt proves the write landed.
                 if not automatic or value(self.notion.page(page["id"]), "最近运行 ID") != run_id:
+                    run["prelaunch_failure"] = "更新 Notion 接单状态"
+                    self.store.put(run)
                     raise
         check = self.notion.page(page["id"])
         if (primary and (value(check, "最近运行 ID") != run_id or value(check, "状态") != "执行中")) or not self.route_matches(check, run):
-            self.seal(run, "启动前路由或状态变化，未启动 Agent")
+            self.seal(run, "启动前路由或状态变化，未启动 Agent", prelaunch_failure="核对 Notion 路由与任务状态")
             self.try_deliver(run)
             return
         if automatic and not delegation_allowed(check):
-            self.seal(run, "启动前用户已关闭转派")
+            self.seal(run, "启动前用户已关闭转派", prelaunch_failure="核对转派权限（任务已关闭转派）")
             self.try_deliver(run)
             return
-        if background:
-            job = asyncio.create_task(self.run_claimed(run, self.config))
-            self.jobs[run_id] = (run, job)
-            job.add_done_callback(lambda task: self.finish_job(run_id, task))
-        else:
-            await self.run_claimed(run, self.config)
+        job = asyncio.create_task(self.run_claimed(run, self.config))
+        self.jobs[run_id] = (run, job)
+        job.add_done_callback(lambda task: self.finish_job(run_id, task))
+        if not background:
+            await job
 
     async def run_claimed(self, run, config):
         run_dir = Path(run["run_dir"])
+        prelaunch_step = "准备本地任务文件"
         try:
-            # The start row is best effort; a failure stays queued and never delays the Agent.
-            self.store.put(run, stats=self.execution_stats(run))
+            # The start row and notice retry independently of the Agent.
+            notify = config.comments and not run.get("automatic")
+            if notify:
+                run.setdefault("comment_operations", {})["claim"] = {"target_discussion_id": run.get("discussion_id")}
+            self.store.put(run, stats=self.execution_stats(run), claim_notice=notify)
+            if notify:
+                self.schedule_claim_notices()
             self.flush_stats(run)
-            if config.comments and not run.get("automatic"):
-                _, run["discussion_id"] = self.conversation_message(run, "claim", f"{run['agent']} 开始处理这个任务。", run.get("discussion_id"))
-                self.store.put(run)
             (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
             (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
             agy_settings = config.agents.get("agy")
             agy_enabled = bool(agent_supported("agy") and agy_settings and agy_settings.get("enabled", True))
             (run_dir / "prompt.txt").write_text(prompt_for(run, agy_enabled=agy_enabled))
             self.store.put(run)
+            prelaunch_step = "准备启动 Agent CLI"
             await self.runner(config, run, self.store)
         except asyncio.CancelledError:
-            self.seal(run, "服务停止，任务中断；请检查保留的工作区和日志")
+            self.seal(run, "服务停止，任务中断；请检查保留的工作区和日志",
+                      prelaunch_failure=prelaunch_step if run["phase"] == "claimed" else None)
             raise
         except Exception as error:
-            self.seal(run, f"{type(error).__name__}: {error}")
+            self.seal(run, f"{type(error).__name__}: {error}",
+                      prelaunch_failure=prelaunch_step if run["phase"] == "claimed" else None)
         else:
             self.seal(run)
         self.try_deliver(run)
@@ -680,6 +768,7 @@ class Worker:
         if not dry_run:
             self.recover()
             self.flush_stats()
+            self.schedule_claim_notices()
             if guarded := [run["id"] for run in self.store.all(active=True) if self.guards_machine(run)]:
                 log.warning("运行 %s 的进程可能仍在执行，本轮不接新任务", ", ".join(guarded))
                 return []
@@ -732,6 +821,14 @@ class Worker:
                     continue
             # Single task per scan; poll picks up freshly edited priorities/configuration.
             break
+        return result
+
+    async def once(self):
+        result = await self.scan()
+        # The one-shot process may exit after delivering a result. Give the notice already
+        # in flight a chance to save its receipt before closing the event loop.
+        if self.claim_notice_task is not None:
+            await self.claim_notice_task
         return result
 
     async def scan_comments(self, *, background=False):
@@ -855,6 +952,8 @@ class Worker:
                 await asyncio.sleep(delay)
         finally:
             jobs = [job for _, job in self.jobs.values()]
+            if self.claim_notice_task is not None:
+                jobs.append(self.claim_notice_task)
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)

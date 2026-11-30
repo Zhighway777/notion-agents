@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import tomllib
 import unittest
 import urllib.error
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from notion_agent import cli
 from notion_agent.config import initial, load, save
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
-                                 ExecutionWriteUncertain, rich, value)
+                                 ExecutionWriteUncertain, rich, text_of, value)
 from notion_agent.runners import command, execute, parse_events, child_environment
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import Worker, outcome, readable_answer, mentioned_agents, prompt_for
@@ -130,13 +131,16 @@ class FakeNotion:
         key = operation["fake_key"]
         self.comments.setdefault(key, message)
         self.comment_names[key] = display_name
-        if self.fail_delivery_once and discussion_id:
+        if self.fail_delivery_once and display_name != "调度程序":
             self.fail_delivery_once = False
             raise NotionError("comment response lost")
         thread = discussion_id or "thread-" + key
         operation.update(comment_id=key, remote_discussion_id=thread)
         persist()
         return key, thread
+
+    async def post_comment_async(self, *args, **kwargs):
+        return self.post_comment(*args, **kwargs)
 
 
 class RemoteCommentNotion(FakeNotion):
@@ -145,6 +149,8 @@ class RemoteCommentNotion(FakeNotion):
         super().__init__(p)
         self.remote = []
         self.posts = []
+        self.hidden = []
+        self.claim_fault = None
         self.reply_fault = None  # "lost": written, response lost; "vanished": also resolved before reconciling
 
     def request(self, method, path, body=None):
@@ -156,21 +162,28 @@ class RemoteCommentNotion(FakeNotion):
         page_id = body.get("parent", {}).get("page_id") or next(
             c["page"] for c in self.remote if c["discussion_id"] == body["discussion_id"])
         self.posts.append((page_id, body))
+        name = body["display_name"]["custom"]["name"]
+        if name == "调度程序":
+            fault, self.claim_fault = self.claim_fault, None
+        else:
+            fault, self.reply_fault = self.reply_fault, None
+        if fault == "rejected":
+            raise NotionRequestRejected("Notion POST comments: HTTP 403")
         comment = {"id": f"remote-{len(self.posts)}", "page": page_id,
                    "discussion_id": body.get("discussion_id") or f"thread-{len(self.posts)}",
                    "created_by": {"id": "integration"}, "rich_text": body["rich_text"],
-                   "display_name": {"resolved_name": body["display_name"]["custom"]["name"]}}
+                   "display_name": {"resolved_name": name}}
         self.remote.append(comment)
-        fault = self.reply_fault if body.get("discussion_id") else None
         if fault:
-            self.reply_fault = None
             if fault == "vanished":
                 self.remote.remove(comment)
+                self.hidden.append(comment)
             raise NotionError("Notion POST comments: 网络错误或响应不确定")
         return comment
 
-    def post_comment(self, *args, **kwargs):
-        return Notion.post_comment(self, *args, **kwargs)
+    comment_requests = Notion.comment_requests
+    post_comment = Notion.post_comment
+    post_comment_async = Notion.post_comment_async
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -199,6 +212,16 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     def worker(self):
         return Worker(self.config, self.notion, self.store, self.fake_runner)
+
+    def notice_first_worker(self):
+        worker = self.worker()
+
+        async def runner(config, run, store):
+            await worker.claim_notice_task
+            await self.fake_runner(config, run, store)
+
+        worker.runner = runner
+        return worker
 
     def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
@@ -482,6 +505,10 @@ else:
         with self.store.db:
             self.store.db.execute("UPDATE stats_outbox SET next_at=''")
 
+    def claim_notices_due(self):
+        with self.store.db:
+            self.store.db.execute("UPDATE claim_notice_outbox SET next_at=''")
+
     def assert_delivery_pending(self, run_id=None):
         run = self.store.get(run_id) if run_id else self.store.all()[-1]
         self.assertEqual(run["phase"], "delivering")
@@ -668,25 +695,205 @@ else:
     async def test_lost_reply_response_reconciles_after_restart(self):
         self.notion = RemoteCommentNotion(page())
         self.notion.reply_fault = "lost"
-        await self.worker().scan()
+        await self.notice_first_worker().once()
         run = self.assert_delivery_pending()
         self.assertEqual(value(self.notion.p, "状态"), "执行中")
         self.restart()
-        await self.worker().scan()
+        await self.worker().once()
         self.assertEqual(self.calls, 1)
         self.assertEqual(len(self.notion.posts), 2)
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
         self.assertEqual(self.store.get(run["id"])["comment_operations"]["reply-0"]["comment_id"], "remote-2")
 
+    async def test_users_me_failure_does_not_prevent_mock_cli_start_or_delivery(self):
+        self.notion = RemoteCommentNotion(page(agent="Claude Code"))
+        self.enable_claude()
+        marker = self.root / "starts"
+        script = self.root / "mock-claude"
+        script.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+with Path("starts").open("a") as starts:
+    starts.write("claude\\n")
+sys.stdin.read()
+verdict = {"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""}
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-session",
+                  "result": "已验证。\\n" + json.dumps(verdict)}))
+""")
+        script.chmod(0o700)
+        self.config.agents["Claude Code"]["command"] = str(script)
+        request = self.notion.request
+        notice_failures = []
+
+        def fail_first_identity_read(method, path, body=None):
+            if ((method, path) == ("GET", "users/me") and not notice_failures
+                    and threading.current_thread() is not threading.main_thread()):
+                notice_failures.append(True)
+                raise NotionError("Notion GET users/me: 网络错误或响应不确定")
+            return request(method, path, body)
+
+        self.notion.request = fail_first_identity_read
+        trigger = self.incoming("@claude 首次派单")
+        self.notion.remote.append({**trigger, "page": "page-1"})
+        await Worker(self.config, self.notion, self.store).once()
+        self.restart()
+        self.claim_notices_due()
+        await Worker(self.config, self.notion, self.store).once()
+
+        run, = self.store.all()
+        self.assertEqual(notice_failures, [True])
+        self.assertEqual(marker.read_text().splitlines(), ["claude"])
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(run["session_id"], "claude-session")
+        self.assertIsNone(run["resume_session_id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertCountEqual([text_of(body["rich_text"]) for _, body in self.notion.posts],
+                              ["Claude Code 开始处理这个任务。", "已验证。"])
+        self.assertTrue(all(body["discussion_id"] == "human-thread" for _, body in self.notion.posts))
+
+    async def test_slow_claim_notice_does_not_block_running_or_delivering_either_project(self):
+        self.notion = RemoteCommentNotion(page())
+        other_dir = Path(self.temp.name + "-other")
+        other_dir.mkdir()
+        self.addCleanup(other_dir.rmdir)
+        self.config.projects["other"] = {"path": str(other_dir)}
+        self.add_card("page-2", "other")
+        loop = asyncio.get_running_loop()
+        notice_started = asyncio.Event()
+        release_notice = threading.Event()
+        request = self.notion.request
+
+        def slow_notice(method, path, body=None):
+            if (method, path) == ("GET", "users/me") and threading.current_thread() is not threading.main_thread():
+                loop.call_soon_threadsafe(notice_started.set)
+                if not release_notice.wait(5):
+                    raise TimeoutError("test did not release claim notice")
+            return request(method, path, body)
+
+        self.notion.request = slow_notice
+
+        async def runner(config, run, store):
+            await notice_started.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+        try:
+            await worker.scan(background=True)
+            await asyncio.wait_for(notice_started.wait(), 2)
+            await worker.scan(background=True)
+            await asyncio.wait_for(asyncio.gather(*(job for _, job in list(worker.jobs.values()))), 2)
+            self.assertEqual(self.calls, 2)
+            self.assertTrue(all(run["phase"] == "complete" for run in self.store.all()))
+            self.assertTrue(all(text_of(body["rich_text"]) == "结论：通过。" for _, body in self.notion.posts))
+            self.assertFalse(worker.claim_notice_task.done())
+        finally:
+            release_notice.set()
+            if worker.claim_notice_task is not None:
+                await worker.claim_notice_task
+
+    async def test_lost_claim_notice_response_reconciles_without_reposting(self):
+        self.notion = RemoteCommentNotion(page())
+        self.notion.claim_fault = "lost"
+        await self.notice_first_worker().once()
+        self.claim_notices_due()
+        await self.worker().once()
+
+        run, = self.store.all()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(run["comment_operations"]["claim"]["comment_id"], "remote-1")
+        self.assertEqual(len(self.notion.posts), 2)
+        self.assertEqual(run["discussion_id"], "thread-2")
+
+    async def test_uncertain_claim_notice_survives_restart_without_holding_result(self):
+        self.notion = RemoteCommentNotion(page())
+        self.notion.claim_fault = "vanished"
+        await self.notice_first_worker().once()
+        run, = self.store.all()
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(run["discussion_id"], "thread-2")
+        claim = run["comment_operations"]["claim"]
+        self.assertTrue(claim["attempted"])
+        self.assertNotIn("comment_id", claim)
+
+        self.restart()
+        self.claim_notices_due()
+        await self.worker().once()
+        self.assertNotIn("comment_id", self.store.get(run["id"])["comment_operations"]["claim"])
+        self.notion.remote.extend(self.notion.hidden)
+        self.claim_notices_due()
+        await self.worker().once()
+        saved = self.store.get(run["id"])
+        self.assertEqual(saved["comment_operations"]["claim"]["comment_id"], "remote-1")
+        self.assertEqual(saved["discussion_id"], "thread-2")
+        self.assertEqual(len(self.notion.posts), 2)
+        self.assertEqual(self.calls, 1)
+
+    async def test_rejected_claim_notice_can_repost_after_explicit_rejection(self):
+        self.notion = RemoteCommentNotion(page())
+        self.notion.claim_fault = "rejected"
+        await self.notice_first_worker().once()
+        self.claim_notices_due()
+        await self.worker().once()
+        run, = self.store.all()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(run["comment_operations"]["claim"]["comment_id"], "remote-3")
+        self.assertEqual(len(self.notion.posts), 3)
+        self.assertEqual(len(self.notion.remote), 2)
+
+    async def test_newer_notice_is_not_used_as_receipt_for_uncertain_older_notice(self):
+        self.notion = RemoteCommentNotion(page())
+        self.notion.claim_fault = "vanished"
+        await self.notice_first_worker().once()
+        original, = self.store.all()
+
+        trigger = self.incoming("@codex 再次处理")
+        self.notion.remote.append({**trigger, "page": "page-1"})
+        await self.notice_first_worker().once()
+        self.claim_notices_due()
+        await self.worker().once()
+
+        old, new = self.store.all()
+        self.assertEqual(old["id"], original["id"])
+        self.assertNotIn("comment_id", old["comment_operations"]["claim"])
+        self.assertEqual(new["comment_operations"]["claim"]["comment_id"], "remote-3")
+        self.assertEqual(len(self.notion.posts), 4)
+        self.assertEqual(self.calls, 2)
+
+    async def test_late_notice_preserves_pending_reply_destination(self):
+        self.notion = RemoteCommentNotion(page())
+        self.notion.claim_fault = "vanished"
+        self.notion.reply_fault = "lost"
+        await self.notice_first_worker().once()
+        run = self.assert_delivery_pending()
+        self.assertIsNone(run.get("discussion_id"))
+        self.assertIsNone(run["comment_operations"]["reply-0"]["discussion_id"])
+
+        self.notion.remote.extend(self.notion.hidden)
+        self.restart()
+        self.claim_notices_due()
+        await self.worker().once()
+
+        run, = self.store.all()
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(run["discussion_id"], "thread-2")
+        self.assertEqual(run["comment_operations"]["claim"]["comment_id"], "remote-1")
+        self.assertEqual(run["comment_operations"]["reply-0"]["comment_id"], "remote-2")
+        self.assertEqual(len(self.notion.posts), 2)
+        self.assertEqual(self.calls, 1)
+
     async def test_uncertain_reply_is_never_resent_or_rerun(self):
         self.notion = RemoteCommentNotion(page())
         self.add_card("page-2", "demo")
         self.notion.reply_fault = "vanished"
-        await self.worker().scan()
+        await self.notice_first_worker().once()
         run = self.assert_delivery_pending()
         for _ in range(2):
             self.restart()
-            await self.worker().scan()
+            await self.worker().once()
         run = self.assert_delivery_pending(run["id"])
         self.assertIn("CommentWriteUncertain", run["delivery_error"])
         self.assertEqual(self.calls, 2)
@@ -754,6 +961,7 @@ else:
         self.assertEqual(first["page_id"], "page-1")
         self.assertIn("未自动重跑", first["error"])
         self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertTrue(any("更新 Notion 接单状态" in s for s in self.notion.comments.values()))
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "待我验收")
 
     async def test_comment_resumes_codex_and_survives_store_restart(self):
@@ -946,6 +1154,121 @@ else:
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
         self.assertEqual(sum("会话 ID 缺失" in s for s in self.notion.comments.values()), 1)
+
+    def record_legacy_users_me_failure(self, run):
+        run.update(phase="complete", target_status="需处理", ended_at=run["started_at"],
+                   error="NotionError: Notion GET users/me: 网络错误或响应不确定",
+                   comment_operations={"claim": {}})
+        self.store.put(run)
+
+    async def test_legacy_users_me_failure_allows_next_claude_mention_as_first_launch(self):
+        await self.worker().scan()  # Codex is the primary Agent.
+        self.enable_claude()
+        old_trigger = self.incoming("@claude 第一次派单")
+
+        async def save_old_run(run, _config):
+            self.record_legacy_users_me_failure(run)
+
+        worker = self.worker()
+        with patch.object(worker, "run_claimed", side_effect=save_old_run):
+            await worker.scan()
+        self.assertTrue(self.store.triggered("page-1", old_trigger["id"], "Claude Code"))
+        self.incoming("@claude 继续处理", id="human-2")
+        self.restart()
+        await self.worker().scan()
+        await self.worker().scan()
+
+        primary, old, fresh = self.store.all()
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(fresh["agent"], "Claude Code")
+        self.assertIsNone(fresh["resume_session_id"])
+        self.assertEqual(fresh["session_id"], "actual-session")
+        self.assertNotIn("session_id", old)
+        self.assertFalse(fresh["primary"])
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), primary["id"])
+
+    async def test_legacy_prelaunch_failure_does_not_hide_a_potential_older_session(self):
+        await self.worker().scan()
+        original, = self.store.all()
+        saved_session = original.pop("session_id")
+        self.store.put(original)  # CLI outcome exists, but its session is missing.
+        later = {key: original[key] for key in (
+            "page_id", "agent", "snapshot", "project_settings", "workspace", "started_at", "delivery_format")}
+        self.record_legacy_users_me_failure(dict(later, id="legacy-later"))
+        self.notion.update("page-1", run_id="legacy-later", status="需处理")
+        trigger = self.incoming("@codex 继续")
+        await self.worker().scan()
+        self.assertFalse(self.store.triggered("page-1", trigger["id"], "Codex"))
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(any("会话 ID 缺失" in s for s in self.notion.comments.values()))
+
+        self.store.put(dict(original, session_id=saved_session))
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.store.latest("page-1")["resume_session_id"], saved_session)
+
+    async def test_confirmed_cli_launch_failure_reports_step_and_allows_retry(self):
+        script = self.root / "bad-cli"
+        script.write_text("#!/nonexistent/notion-agent-test-interpreter\n")
+        script.chmod(0o700)
+        self.config.agents["Codex"]["command"] = str(script)
+        await Worker(self.config, self.notion, self.store).scan()
+        failed, = self.store.all()
+        self.assertEqual(failed["target_status"], "需处理")
+        self.assertNotIn("pid", failed)
+        self.assertNotIn("session_id", failed)
+        notice, = failed["reply_chunks"]
+        self.assertIn("Agent 尚未启动", notice)
+        self.assertIn("启动 Agent CLI", notice)
+        self.assertIn("新增评论", notice)
+        self.assertIn(notice, self.notion.comments.values())
+        self.assertNotIn("需要你确认", notice)
+
+        self.incoming("@codex 修好配置后重试")
+        self.config.agents["Codex"]["command"] = "/usr/bin/true"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertIsNone(self.store.latest("page-1")["resume_session_id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+
+    async def test_uncertain_cli_launch_failure_protects_next_mention(self):
+        async def uncertain_runner(config, run, store):
+            run["phase"] = "spawning"
+            store.put(run)
+            raise RuntimeError("进程创建结果不明")
+
+        await Worker(self.config, self.notion, self.store, uncertain_runner).scan()
+        run, = self.store.all()
+        self.assertNotIn("prelaunch_failure", run)
+        self.incoming("@codex 重试")
+        await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertTrue(any("会话 ID 缺失" in s for s in self.notion.comments.values()))
+
+    async def test_recover_unstarted_agy_with_empty_event_log_allows_next_mention(self):
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "agy"
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
+
+        async def save_unstarted(run, _config):
+            (Path(run["run_dir"]) / "events.jsonl").touch()
+
+        with patch("notion_agent.config.platform", "darwin"):
+            worker = self.worker()
+            with patch.object(worker, "run_claimed", side_effect=save_unstarted):
+                await worker.once()
+            self.restart()
+            await self.worker().once()
+            failed, = self.store.all()
+            self.assertEqual(failed["phase"], "complete")
+            self.assertNotIn("protocol_error", failed)
+
+            self.incoming("@agy 重新开始")
+            await self.worker().once()
+
+        self.assertEqual(self.calls, 1)
+        retried = self.store.latest("page-1")
+        self.assertIsNone(retried["resume_session_id"])
+        self.assertEqual(retried["session_id"], "actual-session")
 
     async def test_disabled_agent_notice_retries_when_enabled(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
@@ -1335,7 +1658,7 @@ else:
         self.assertEqual(self.notion.body_text, "请输出测试报告，验收：给出结论。")
 
     async def test_conversation_has_only_readable_content_and_summary(self):
-        await self.worker().scan()
+        await self.notice_first_worker().once()
         messages = list(self.notion.comments.values())
         self.assertEqual(messages, ["Codex 开始处理这个任务。", "结论：通过。"])
         self.assertEqual(list(self.notion.comment_names.values()), ["调度程序", "Codex"])
@@ -1347,7 +1670,7 @@ else:
     async def test_claude_answer_is_signed_as_claude(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
         self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
-        await self.worker().scan()
+        await self.notice_first_worker().once()
         self.assertEqual(list(self.notion.comment_names.values()), ["调度程序", "Claude Code"])
 
     async def test_workspace_guide_is_saved_and_not_inserted_into_task(self):
