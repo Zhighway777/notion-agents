@@ -156,6 +156,27 @@ Claude 的审查意见会回到同一讨论。如果需要 Codex 继续，Claude
 
 耗时为本地记录的接单时间到执行结束时间之差，包含启动准备，不包含排队、人工等待和结果回写重试。统计包含同一 issue 的首次执行、评论续办和附属 Agent，成功与失败均计入；未接单、缺少有效起止时间的记录不计入。服务从本机保存的运行历史重算绝对值，重试回写不会重复累加；迁移机器时需一起迁移该 issue 的本地历史。历史记录不完整时统计也不完整，服务中断后恢复的结束时间可能晚于实际进程结束时间。
 
+## 解释已交付任务
+
+看完任务交付后，如需直接追问主 Agent「为什么这么做」「带我走一遍改动」或「这些测试证明了什么」，可在执行该任务的本机打开只读原生会话分支：
+
+```sh
+python3 -m notion_agent explain "<Notion 任务分享链接>"
+```
+
+如果不在配置文件所在目录执行，可通过 `--config` 指定配置文件路径：
+
+```sh
+python3 -m notion_agent --config /path/to/config.toml explain "<Notion 任务分享链接>"
+```
+
+- 链接来源：在 Notion 中打开具体任务卡，点击「分享 → 复制链接」。支持标准页面链接（`notion.so`、`*.notion.site`、`app.notion.com/p/...`）以及看板侧边／居中预览链接（含 `?p=<卡片 ID>`）。
+- 记录选择：只读取本机现有运行记录（不访问 Notion API、不持有服务锁，也不影响原任务的派发和交付），自动选取该任务最近一轮已交付的主 Agent 运行，跳过附属 Agent、未交付运行及人工 `resolve` 解除的运行。
+- 会话分支：首版支持 fork Codex 和 Claude Code 会话，并在该运行的项目目录启动默认只读的独立交互会话（使用本机仍可用的会话历史）：
+  - Codex：`codex fork --sandbox read-only --cd <项目目录> <SESSION_ID>`
+  - Claude Code：在 `<项目目录>` 执行 `claude --resume <SESSION_ID> --fork-session --permission-mode plan`
+- 错误提示：链接无效、本机没有该任务的已交付主 Agent 记录、该 Agent 不支持 fork（如 `agy`）、运行记录缺少会话 ID、项目目录不存在或 CLI 不可执行时，命令会输出明确提示并以非零状态退出。
+
 ## 查看和恢复
 
 可选的 `execution_data_source_id` 指向共用执行记录表。字段为：`执行` title、`任务` relation（关联任务库）、`Agent` select、`执行时间` date、`耗时（秒）` number、`结果` select（执行中／待我验收／需处理）、`触发方式` select（任务派单／评论续聊／自动派单／自动续跑）、`机器` rich_text、`运行 ID` rich_text、`开始时间（原始）` rich_text、`结束时间（原始）` rich_text。可另加分钟公式和原生时间线视图；原始表收纳到后台数据即可。
@@ -238,5 +259,7 @@ python3 -m unittest discover -s tests -v
 已通过真实 Codex 任务验证接单、执行、测试与结果回写，已安装本机 launchd 服务。Notion 项目表与直接目录执行另有针对性测试。评论功能已实测读取真实 issue 评论和解析作者类型，Codex resume 与 Claude --resume 参数经本机 CLI help 核对，续聊进程调用通过模拟 CLI 子进程验证。尚未完成评论派发的真实双 Agent 跨轮闭环、Claude 真实闭环、后台 MCP/技能/OpenViking 全面验证、第二台机器及 systemd 验收。
 
 agy 1.5.20 已在 Mac 的临时 launchd 作业中通过只读派单、同会话续聊和权限拒绝测试，测试使用真实 CLI 和模拟 Notion 回写。Linux 路由由模拟平台测试覆盖。Codex 与 Claude Code 的本机只读 CLI 回归均通过。正式看板的 agy 闭环在部署后验收。
+
+`explain` 的链接解析、运行筛选、两种 CLI 参数和错误提示已通过单元测试与模拟子进程验证。Codex CLI 已用模拟历史在终端打开分支，并确认源会话记录保持原样。Claude Code 的真实历史会话仍待交互测试。
 
 Notion 接口依据：[数据源查询](https://developers.notion.com/reference/query-a-data-source)、[追加结果块](https://developers.notion.com/reference/patch-block-children)、[数据源 schema](https://developers.notion.com/reference/update-a-data-source)。
