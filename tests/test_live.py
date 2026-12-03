@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from notion_agent.live import LiveTurn
+from notion_agent.progress import AgyProgressStream
 from notion_agent.runners import parse_events
 from notion_agent.worker import readable_answer, outcome
 
@@ -24,6 +25,24 @@ class Pipe:
 
 
 class LiveTests(unittest.IsolatedAsyncioTestCase):
+    def test_acp_progress_spans_chunks_and_starts_countdown_when_received(self):
+        message = '{"type":"notion_progress","percent":75,"remaining_minutes":3,"stage":"正在复核"}'
+
+        def update(kind, text):
+            return json.dumps({"method": "session/update", "params": {"sessionId": "test", "update": {
+                "sessionUpdate": kind, "content": {"text": text}}}}) + "\n"
+
+        stream = AgyProgressStream()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            partial_event = update("agent_message_chunk", message[20:])
+            path.write_text(update("agent_message_chunk", message[:20]) + partial_event[:40])
+            self.assertIsNone(stream.summary(path, 120))
+            with path.open("a") as events:
+                events.write(partial_event[40:] + update("tool_call", '{"type":"notion_progress","percent":99}'))
+            self.assertEqual(stream.summary(path, 130), "███████░░░ 75% · 正在复核 · 约剩 3 分钟")
+            self.assertEqual(stream.summary(path, 195), "███████░░░ 75% · 正在复核 · 约剩 2 分钟")
+
     async def asyncSetUp(self):
         self.process = SimpleNamespace(stdin=Pipe(), stdout=asyncio.StreamReader(), returncode=None)
         self.events = io.StringIO()

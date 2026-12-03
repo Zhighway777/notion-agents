@@ -288,6 +288,132 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
 
+    async def test_progress_counts_down_on_the_current_run_and_final_summary_replaces_it(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = self.worker()
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+        run, job = next(iter(worker.jobs.values()))
+        try:
+            run_dir = Path(run["run_dir"])
+            report = run_dir / "progress.json"
+            self.assertIn(str(report), (run_dir / "prompt.txt").read_text())
+            report.write_text('{"percent": 40, "remaining_minutes": 8, "stage": "正在验收"}')
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1], (None, None, "████░░░░░░ 40% · 正在验收 · 约剩 8 分钟"))
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+
+            earlier = report.stat().st_mtime - 120
+            os.utime(report, (earlier, earlier))
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1][2], "████░░░░░░ 40% · 正在验收 · 约剩 6 分钟")
+
+            earlier -= 480
+            os.utime(report, (earlier, earlier))
+            worker.flush_progress()
+            self.assertIn("已超出预计时间（估计待更新）", self.notion.writes[-1][2])
+            before = len(self.notion.writes)
+            report.write_text('{"percent": 110, "remaining_minutes": 2, "stage": "无效报告"}')
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+
+            report.write_text('{"percent": 70, "remaining_minutes": 3, "stage": "正在复核"}')
+            self.notion.update(run["page_id"], status="放弃")
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+        finally:
+            self.notion.update(run["page_id"], status="执行中")
+            release.set()
+            await job
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收。")
+
+    async def test_progress_keeps_updating_while_board_scan_backs_off(self):
+        self.config.poll_seconds = 0.01
+        worker = self.worker()
+        reached = asyncio.Event()
+        calls = []
+
+        async def failed_scan(**kwargs):
+            calls.append("scan")
+            raise NotionError("测试看板网络错误")
+
+        def publish():
+            calls.append("progress")
+            if calls.count("progress") == 2:
+                reached.set()
+
+        with (patch("notion_agent.worker.load", return_value=self.config),
+              patch.object(worker, "scan", side_effect=failed_scan),
+              patch.object(worker, "flush_progress", side_effect=publish)):
+            job = asyncio.create_task(worker.serve())
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=0.5)
+            finally:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        self.assertEqual(calls, ["scan", "progress", "progress"])
+
+    async def test_agy_progress_from_assistant_text_updates_running_summary(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
+        report = '{"type":"notion_progress","percent":50,"remaining_minutes":4,"stage":"已读完台账"}'
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+            run["answer"] = report + "\n" + run["answer"]
+
+        worker = self.worker()
+        worker.runner = runner
+        with patch("notion_agent.config.platform", "darwin"):
+            await worker.scan(background=True)
+        await started.wait()
+        run, job = next(iter(worker.jobs.values()))
+        try:
+            path = Path(run["run_dir"])
+            prompt = (path / "prompt.txt").read_text()
+            self.assertIn('"type": "notion_progress"', prompt)
+            self.assertNotIn("progress.json", prompt)
+            events = path / "events.jsonl"
+            with events.open("w") as stream:
+                tool = {"step_type": "tool", "text_delta": report + "\n"}
+                first = {"step_type": "agent_response", "state": "ACTIVE", "text_delta": report[:22]}
+                for event in (tool, first):
+                    stream.write(json.dumps({"event": "step_update", "step_update": event}) + "\n")
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+            second = {"step_type": "agent_response", "state": "DONE", "text_delta": report[22:]}
+            with events.open("a") as stream:
+                stream.write(json.dumps({"event": "step_update", "step_update": second}) + "\n")
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1][2], "█████░░░░░ 50% · 已读完台账 · 约剩 4 分钟")
+            self.assertFalse((path / "progress.json").exists())
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+        finally:
+            release.set()
+            await job
+        self.assertNotIn("notion_progress", run["timeline_answer"])
+        self.assertNotIn(run["id"], worker.agy_progress_streams)
+
     async def test_agy_mac_assignment_and_comment_resume_through_runner(self):
         self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
         self.relation_project()

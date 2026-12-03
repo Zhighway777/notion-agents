@@ -14,6 +14,7 @@ from pathlib import Path
 from . import workspace
 from .config import AGENT_NAMES, agent_supported, load
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
+from .progress import AgyProgressStream, PROGRESS_MESSAGE, file_summary
 from .runners import execute, json_events, process_alive, parse_events
 
 log = logging.getLogger(__name__)
@@ -127,6 +128,22 @@ def fingerprint(snapshot):
 
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
+    progress = ""
+    if run.get("primary", True) and run.get("run_dir"):
+        example = {"percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
+        if run["agent"] == "agy":
+            example = {"type": PROGRESS_MESSAGE, **example}
+            delivery = "直接在助理消息中输出一行进度 JSON，单独成行并以换行结束。调度器负责接收和回写。"
+        else:
+            path = Path(run["run_dir"]) / "progress.json"
+            delivery = f"将最新进度写入 {path}。先写同目录临时文件，再原子替换目标文件。"
+        progress = (
+            f"执行进度：开工制定计划后、阶段变化时，或继续工作约三分钟后有机会时，"
+            f"{delivery}\n内容示例：{json.dumps(example, ensure_ascii=False)}。"
+            "进度用 0 到 99 的整数，预计剩余时间用 1 到 1440 的整数分钟，无法估计时用 null。"
+            "按实际完成的工作估计，阶段用一句用户可见且不含私密信息的描述。"
+            "进度无法上报时继续执行任务。\n\n"
+        )
     prompt = f"""你正在执行由用户通过 Notion 明确派发给本机的任务。
 任务：{task['title']}
 Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
@@ -145,7 +162,7 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 如果未完成任务或需要用户输入，task_outcome 用 needs_attention。
 只有任务验收条件满足时才用 ready_for_review。无需测试的调研任务说明不适用。
 
---- 用户的任务正文 ---
+{progress}--- 用户的任务正文 ---
 {task['body']}
 """
     if parent := task.get("parent"):
@@ -196,7 +213,8 @@ def readable_answer(answer):
             metadata = json.loads(line)
         except ValueError:
             continue
-        if isinstance(metadata, dict) and metadata.get("task_outcome") in ("ready_for_review", "needs_attention"):
+        if isinstance(metadata, dict) and (metadata.get("task_outcome") in ("ready_for_review", "needs_attention")
+                                           or metadata.get("type") == PROGRESS_MESSAGE):
             hidden.add(index)
             if index > 0 and lines[index - 1].strip() in ("```", "```json"):
                 if index + 1 < len(lines) and lines[index + 1].strip() == "```":
@@ -229,6 +247,7 @@ class Worker:
         self.runner = runner
         self.jobs = {}
         self.turns = {}
+        self.agy_progress_streams = {}
         self.claim_notice_task = None
 
     def effective_page(self, page):
@@ -288,6 +307,7 @@ class Worker:
     def finish_job(self, run_id, task):
         self.jobs.pop(run_id)
         self.turns.pop(run_id, None)
+        self.agy_progress_streams.pop(run_id, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             log.error("运行 %s 等待恢复：%s: %s", run_id, type(error).__name__, error)
 
@@ -921,6 +941,37 @@ class Worker:
             self.seal(run)
         self.try_deliver(run)
 
+    def flush_progress(self):
+        current_time = datetime.now(timezone.utc).timestamp()
+        for run, task in self.jobs.values():
+            if task.done() or run["phase"] != "running" or not run.get("primary", True):
+                continue
+            path = Path(run["run_dir"])
+            if run["agent"] == "agy":
+                stream = self.agy_progress_streams.get(run["id"])
+                if stream is None:
+                    stream = self.agy_progress_streams[run["id"]] = AgyProgressStream()
+                summary = stream.summary(path / "events.jsonl", current_time)
+            else:
+                summary = file_summary(path / "progress.json", current_time)
+            if summary is None or summary == run.get("last_progress_summary"):
+                continue
+            try:
+                page = self.notion.page(run["page_id"])
+                if (page.get("archived") or page.get("in_trash") or value(page, "状态") != "执行中"
+                        or value(page, "最近运行 ID") != run["id"]):
+                    continue
+                if value(page, "运行摘要") != summary:
+                    self.notion.update(run["page_id"], summary=summary)
+                run["last_progress_summary"] = summary
+            except NotionError as error:
+                log.warning("执行进度回写待重试：%s", error)
+
+    async def publish_progress(self):
+        while True:
+            self.flush_progress()
+            await asyncio.sleep(self.config.poll_seconds)
+
     async def scan(self, dry_run=False, *, background=False):
         if not dry_run:
             await self.scan_steers()
@@ -1220,6 +1271,7 @@ class Worker:
     async def serve(self):
         log.info("服务启动：机器 %s，每 %s 秒扫描一次", self.config.machine_id, self.config.poll_seconds)
         delay = self.config.poll_seconds
+        progress_job = asyncio.create_task(self.publish_progress())
         try:
             while True:
                 try:
@@ -1240,7 +1292,7 @@ class Worker:
                     delay = min(max(delay * 2, 1), 300)
                 await asyncio.sleep(delay)
         finally:
-            jobs = [job for _, job in self.jobs.values()]
+            jobs = [progress_job, *(job for _, job in self.jobs.values())]
             if self.claim_notice_task is not None:
                 jobs.append(self.claim_notice_task)
             for job in jobs:
