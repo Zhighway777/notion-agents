@@ -90,7 +90,16 @@ python3 -m notion_agent run
 
 当前轮询页面级开放评论，不递归读取正文块的行内评论；已解决或删除的评论不可依赖此 API 获取，扫描前被解决的指令可能漏过。请在页面评论中派发，并保留讨论开放。评论读取行为依据 [Notion 官方说明](https://developers.notion.com/guides/data-apis/working-with-comments)。全状态扫描会增加 API 请求，规模较大时需进一步优化。
 
-代码和调研任务都直接使用配置的项目目录，保留已有文件和未提交改动。不要求 Git 仓库、干净工作区或基线分支，不自动创建目录、切换分支、提交、推送或合并。每机一次执行一个任务。项目指令、MCP、技能和记忆的加载效果需分别实测，不能由 CLI 已安装推断。
+代码和调研任务都直接使用配置的项目目录，保留已有文件和未提交改动。不要求 Git 仓库、干净工作区或基线分支，不自动创建目录、切换分支、提交、推送或合并。项目指令、MCP、技能和记忆的加载效果需分别实测，不能由 CLI 已安装推断。
+
+### 运行中补充指令
+
+- 常驻服务下，在**同一卡片**新增 `@正在运行的Agent 实际补充内容`。即使普通并发槽已满，仍会按 `poll_seconds` 检查活跃卡片。指令不撤销已完成的工具动作；轮次比轮询短时，可能来不及送进当前轮。
+- 回执在触发评论所在的讨论中区分「补充已送入当前轮」「将沿原会话续聊」「已由原会话的后续输入处理」及「无法确认」。不同 Agent 的点名仍按普通派单处理；不同时运行同一卡的两个 Agent。
+- 按评论 ID 和 Agent 持久去重。若服务中断或协议未确认接收，保留不确定状态、不自动重投；先检查原轮结果，再决定是否新发评论。明确没进原轮的补充才能按原会话续聊。已进入原轮的补充不会作为后续评论指令再次送入。
+- 接单前记录已有开放评论的 ID，用来区分同一分钟的旧评论和新补充。如果拉取基线失败，则退回保守的时间比较，可能漏过开工同一分钟的补充。若 Agent 在创建会话前启动失败，只尝试续接同卡、同 Agent、同项目目录下可确认的原会话；找不到时会回执说明，不会反复重试。
+- 本机验证版本：Codex CLI `0.169.0`（App Server `turn/steer` 绑定线程与轮次）、Claude Code `2.1.308`（Agent SDK 兼容的 CLI 双向 `stream-json`，用结果中的消息 UUID 区分原轮与下一轮；首条结果后最多再等 30 秒确认，仍受全局超时限制）、agy `1.5.23`（`agy acp`）。可对任一 Agent 配置 `live_steer = false` 回退旧 CLI；`once` 不开实时扫描。Codex App Server 支持配置参数 `--sandbox`、`--model`、`-c`、功能开关及 `--strict-config`；其他旧 `exec` 专属参数需先迁移。
+- agy 只在 macOS 启用。ACP 保留沙箱和会话权限配置，请求人机交互的权限默认拒绝，不会代用户批准。本机 ACP 默认模型提示账号验证；使用已获授权的 `acp_model = "gemini-4-carbon-medium"` 实测通过。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
 
 最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude Code 和 agy 报告的工具权限拒绝也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
 
@@ -114,7 +123,7 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
 
 `proxy_env` 支持 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写写法。配置值只传给 agy 子进程。launchd 可直接启动绝对路径指定的 CLI，代理也由调度器注入，无需交互 shell 的代理函数。保持本机代理监听该地址。
 
-调度器传入 `--mode auto --sandbox`，在会话设置里关闭工作区外访问。当 agy 回退到默认模式时，`proceed-in-sandbox` 仍允许沙箱内终端命令。可在 `permissions` 填写 `allow`、`ask` 和 `deny` 字符串数组。CLI 无法判断被拒工具是否为任务必需，因此任一权限拒绝都会使该轮交付判为「需处理」，即使 CLI 退出码为 0。附属 Agent 会在评论说明失败。参考 [Antigravity CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
+调度器在 ACP 中请求 `auto` 模式，并开启 `--sandbox`、在会话设置里关闭工作区外访问；`once` 或关闭实时功能时沿用 `--mode auto --sandbox` 的旧 CLI。可在 `permissions` 填写 `allow`、`ask` 和 `deny` 字符串数组。已检测到的权限拒绝会使该轮交付判为「需处理」，即使 CLI 退出码为 0。附属 Agent 会在评论说明失败。参考 [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
 
 1. Mac 上的现有运行结束后，把已审阅的 worker 部署到 launchd 的工作目录。将上述 agy 配置加入服务的 `config.toml`，使用本机实际的 CLI 路径和代理端口。
 2. 沿用服务账号现有的 Notion 凭据配置，对部署目录运行 `python3 -m notion_agent doctor`。重启 `launchctl kickstart -k gui/$(id -u)/top.mclab.notion-agent`，确认服务运行且完成扫描。

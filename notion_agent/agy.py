@@ -31,6 +31,7 @@ def parse_events(events, stderr_path):
     success = False
     denied = False
     problems = []
+    previous_answers = []
     for event in events:
         kind = event.get("event")
         if kind == "init":
@@ -51,6 +52,10 @@ def parse_events(events, stderr_path):
             ))
         elif kind == "error":
             problems.append(str(event.get("error") or "agy 执行失败"))
+        elif kind == "previous_turn_answer":
+            response = event.get("response")
+            if isinstance(response, str) and response.strip():
+                previous_answers.append(response.strip())
         elif kind == "result":
             result = event.get("result")
             if not isinstance(result, dict):
@@ -79,5 +84,9 @@ def parse_events(events, stderr_path):
         problems.append("agy 未返回有效的最终结果")
     if denied:
         problems.append("agy 有工具操作因权限被拒绝或跳过")
-    return {"session_id": session, "answer": answer, "protocol_success": success and not problems,
-            "protocol_error": "；".join(problems), "permission_denied": denied}
+    parsed = {"session_id": session, "answer": answer, "protocol_success": success and not problems,
+              "protocol_error": "；".join(problems), "permission_denied": denied}
+    if previous_answers:
+        parsed["final_answer"] = answer
+        parsed["answer"] = "\n\n---\n\n".join([*previous_answers, answer.strip() or "后续补充尚待处理。"])
+    return parsed

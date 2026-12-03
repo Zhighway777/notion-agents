@@ -46,6 +46,8 @@ class Store:
         self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('comments_since', ?)",
                         (datetime.now(timezone.utc).isoformat(),))
         self.db.execute("CREATE TABLE IF NOT EXISTS comment_triggers (page_id TEXT, comment_id TEXT, agent TEXT, run_id TEXT, PRIMARY KEY(page_id, comment_id, agent))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS comment_steers (page_id TEXT, comment_id TEXT, agent TEXT, "
+                        "run_id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(page_id, comment_id, agent))")
         fresh = not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stats_outbox'").fetchone()
         # Timeline rows and timing fields retry here, decoupled from task delivery.
         self.db.execute("CREATE TABLE IF NOT EXISTS stats_outbox (channel TEXT, key TEXT, page_id TEXT, run_id TEXT, "
@@ -74,6 +76,37 @@ class Store:
     def triggered(self, page_id, comment_id, agent):
         return self.db.execute("SELECT 1 FROM comment_triggers WHERE page_id=? AND comment_id=? AND agent=?",
                                (page_id, comment_id, agent)).fetchone() is not None
+
+    def steers(self, page_id=None, *, outstanding=False):
+        query = "SELECT status, data FROM comment_steers"
+        conditions, args = [], []
+        if page_id is not None:
+            conditions.append("page_id=?")
+            args.append(page_id)
+        if outstanding:
+            conditions.append("json_extract(data, '$.notice.comment_id') IS NULL")
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        rows = self.db.execute(query + where + " ORDER BY rowid", args)
+        return [dict(json.loads(data), status=status) for status, data in rows]
+
+    def put_steer(self, item):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO comment_steers VALUES (?,?,?,?,?,?)",
+                            (item["page_id"], item["comment"]["id"], item["agent"], item["run_id"], item["status"],
+                             json.dumps(item, ensure_ascii=False)))
+
+    def steer_status(self, item, status, request_id=None):
+        item["status"] = status
+        with self.db:
+            self.db.execute("UPDATE comment_steers SET status=?, data=CASE WHEN ? IS NULL THEN data "
+                            "ELSE json_set(data, '$.request_id', ?) END WHERE page_id=? AND comment_id=? AND agent=?",
+                            (status, request_id, request_id, item["page_id"], item["comment"]["id"], item["agent"]))
+
+    def steer_notice(self, item, operation):
+        with self.db:
+            self.db.execute("UPDATE comment_steers SET data=json_set(data, '$.notice', json(?)) "
+                            "WHERE page_id=? AND comment_id=? AND agent=?",
+                            (json.dumps(operation, ensure_ascii=False), item["page_id"], item["comment"]["id"], item["agent"]))
 
     def history(self, page_id):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM runs WHERE page_id=? ORDER BY rowid", (page_id,))]
@@ -105,6 +138,7 @@ class Store:
                       for op in run.get("comment_operations", {}).values()]
         operations.extend(json.loads(row[0]) for row in self.db.execute(
             "SELECT value FROM metadata WHERE key LIKE ?", ("comment-problem:" + page_id + ":%",)))
+        operations.extend(item.get("notice", {}) for item in self.steers(page_id))
         return {op["comment_id"] for op in operations if op.get("comment_id")}
 
     def put(self, run, stats=(), *, claim_notice=False):
@@ -112,6 +146,8 @@ class Store:
             if run.get("trigger"):
                 self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
                                 (run["page_id"], run["trigger"]["id"], run["agent"], run["id"]))
+                self.db.execute("UPDATE comment_steers SET status='claimed' WHERE page_id=? AND comment_id=? AND agent=? AND status='followup'",
+                                (run["page_id"], run["trigger"]["id"], run["agent"]))
             self.db.execute("INSERT INTO runs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, data=excluded.data",
                             (run["id"], run["page_id"], run["phase"], json.dumps(run, ensure_ascii=False)))
             if claim_notice:
