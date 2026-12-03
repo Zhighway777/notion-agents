@@ -7,8 +7,8 @@
 | 文件 | 改动 |
 | --- | --- |
 | `notion_agent/store.py` | Windows 用 `msvcrt.locking` 代替 `fcntl`，锁目录改为用户临时目录 |
-| `notion_agent/runners.py` | 进程身份/终止改为 Windows 实现；Codex 走 `codex_server`，agy 走 `agy_app` |
-| `notion_agent/codex_server.py` | **新增**。用 `codex app-server`（JSON-RPC over stdio）执行任务。`codex exec` 产生的会话 `source=exec`，桌面 App 侧边栏不显示；app-server 创建的会话 `source=vscode`，会正常出现在对话列表，支持 `thread/resume` 续聊 |
+| `notion_agent/runners.py` | 进程身份/终止改为 Windows 实现；Codex 走 `codex_app`，agy 走 `agy_app` |
+| `notion_agent/codex_app.py` | **新增**。用 `codex app-server`（JSON-RPC over stdio）执行任务。`codex exec` 产生的会话 `source=exec`，桌面 App 侧边栏不显示；app-server 创建的会话 `source=vscode`，会正常出现在对话列表，支持 `thread/resume` 续聊 |
 | `notion_agent/agy_app.py` | **新增**。用 Antigravity App 的本地 agent API（`language_server.exe agentapi new-conversation / send-message`）执行任务。`agy` CLI 的会话存在 `~/.gemini/antigravity-cli`，App 不显示；agentapi 的会话直接出现在 App 侧边栏 |
 | `notion_agent/cli.py` / `config.py` / `worker.py` | Windows 信号处理、允许 agy 在 Windows 启用 |
 

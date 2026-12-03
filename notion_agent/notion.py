@@ -223,11 +223,6 @@ class Notion:
                 clean = name.strip()
                 if not clean or clean in existing:
                     continue
-                prompt_text = (
-                    kind_defs.ensure_local_kind_prompt(prompts_dir, clean)
-                    if prompts_dir is not None
-                    else kind_defs.default_kind_prompt(clean)
-                )
                 summary = kind_defs.default_kind_summary(clean)
                 created = self.request("POST", "pages", {
                     "parent": {"type": "data_source_id", "data_source_id": source_id},
@@ -236,9 +231,6 @@ class Notion:
                         "说明": {"rich_text": rich(summary)},
                     },
                 })
-                blocks = markdown_to_blocks(prompt_text)
-                if blocks:
-                    self.append_blocks(created["id"], blocks)
                 existing[clean] = created
                 created_names.append(clean)
 

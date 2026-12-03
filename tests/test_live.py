@@ -1,0 +1,213 @@
+import asyncio
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from notion_agent.live import LiveTurn
+from notion_agent.progress import AgyProgressStream
+from notion_agent.runners import parse_events
+from notion_agent.worker import readable_answer, outcome
+
+
+class Pipe:
+    def __init__(self):
+        self.messages = asyncio.Queue()
+
+    def write(self, data):
+        self.messages.put_nowait(json.loads(data))
+
+    def is_closing(self):
+        return False
+
+
+class LiveTests(unittest.IsolatedAsyncioTestCase):
+    def test_acp_progress_spans_chunks_and_starts_countdown_when_received(self):
+        message = '{"type":"notion_progress","percent":75,"remaining_minutes":3,"stage":"正在复核"}'
+
+        def update(kind, text):
+            return json.dumps({"method": "session/update", "params": {"sessionId": "test", "update": {
+                "sessionUpdate": kind, "content": {"text": text}}}}) + "\n"
+
+        stream = AgyProgressStream()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            partial_event = update("agent_message_chunk", message[20:])
+            path.write_text(update("agent_message_chunk", message[:20]) + partial_event[:40])
+            self.assertIsNone(stream.summary(path, 120))
+            with path.open("a") as events:
+                events.write(partial_event[40:] + update("tool_call", '{"type":"notion_progress","percent":99}'))
+            self.assertEqual(stream.summary(path, 130), "███████░░░ 75% · 正在复核 · 约剩 3 分钟")
+            self.assertEqual(stream.summary(path, 195), "███████░░░ 75% · 正在复核 · 约剩 2 分钟")
+
+    async def asyncSetUp(self):
+        self.process = SimpleNamespace(stdin=Pipe(), stdout=asyncio.StreamReader(), returncode=None)
+        self.events = io.StringIO()
+
+    def feed(self, **message):
+        self.process.stdout.feed_data(json.dumps(message).encode() + b"\n")
+
+    async def sent(self):
+        return await asyncio.wait_for(self.process.stdin.messages.get(), 2)
+
+    async def start(self, agent):
+        live = LiveTurn(agent, self.process, self.events)
+        task = asyncio.create_task(live.run("initial prompt", "/project", None, {}))
+        self.addAsyncCleanup(self.finish, task)
+        return live, task
+
+    async def finish(self, task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_codex_turn_end_before_steer_response(self):
+        live, task = await self.start("Codex")
+        self.feed(id=(await self.sent())["id"], result={})
+        self.assertEqual((await self.sent())["method"], "initialized")
+        self.feed(id=(await self.sent())["id"], result={"thread": {"id": "thread"}})
+        self.feed(id=(await self.sent())["id"], result={"turn": {"id": "turn"}})
+        await asyncio.sleep(0)
+        receipts = []
+        self.assertEqual(live.offer("correction", lambda request: receipts.append("sending"), receipts.append), "sending")
+        request = await self.sent()
+        self.assertEqual(request["method"], "turn/steer")
+        self.assertEqual(request["params"]["threadId"], "thread")
+        self.assertEqual(request["params"]["expectedTurnId"], "turn")
+        self.feed(method="turn/completed", params={"threadId": "some-other-thread", "turn": {"id": "turn", "status": "completed"}})
+        self.feed(method="turn/completed", params={"threadId": "thread", "turn": {"id": "turn", "status": "completed"}})
+        await asyncio.sleep(0)
+        self.assertEqual(live.offer("second", self.fail, self.fail), "followup")
+        self.assertFalse(task.done())
+        self.feed(id=request["id"], error={"code": -32600, "message": "no active turn to steer"})
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(receipts, ["sending", "followup"])
+
+    async def test_claude_replay_is_not_proof_of_same_turn(self):
+        live, task = await self.start("Claude Code")
+        initial = await self.sent()
+        self.feed(type="system", subtype="init", session_id="claude-session")
+        await asyncio.sleep(0)
+        receipts = []
+        live.offer("same turn", lambda request: None, receipts.append)
+        applied = await self.sent()
+        live.offer("late turn", lambda request: None, receipts.append)
+        late = await self.sent()
+        self.feed(type="user", isReplay=True, uuid=late["uuid"], session_id="claude-session")
+        self.feed(type="result", subtype="success", session_id="claude-session", result="first answer",
+                  user_message_uuids=[initial["uuid"], applied["uuid"]], permission_denials=[{"tool_name": "Bash"}])
+        await asyncio.sleep(0)
+        self.assertEqual(receipts, ["steered"])
+        self.feed(type="result", subtype="success", session_id="claude-session", result="second answer",
+                  user_message_uuids=[late["uuid"]], permission_denials=[])
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(receipts, ["steered", "continued"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            path.write_text(self.events.getvalue())
+            parsed = parse_events(path, "Claude Code")
+        self.assertEqual(parsed["answer"], "second answer")
+        self.assertTrue(parsed["permission_denied"])
+        self.assertFalse(parsed["protocol_success"])
+
+    async def test_claude_error_result_does_not_confirm_delivery(self):
+        live, task = await self.start("Claude Code")
+        initial = await self.sent()
+        self.feed(type="system", subtype="init", session_id="claude-session")
+        await asyncio.sleep(0)
+        receipts = []
+        live.offer("correction", lambda request: None, receipts.append)
+        correction = await self.sent()
+        self.feed(type="result", subtype="error_during_execution", is_error=True, session_id="claude-session",
+                  user_message_uuids=[initial["uuid"], correction["uuid"]])
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(receipts, ["uncertain"])
+
+    async def test_claude_result_without_confirmation_finishes_within_grace(self):
+        with patch("notion_agent.live.CLAUDE_RESULT_GRACE_SECONDS", .05):
+            live, task = await self.start("Claude Code")
+            initial = await self.sent()
+            self.feed(type="system", subtype="init", session_id="claude-session")
+            await asyncio.sleep(0)
+            receipts = []
+            live.offer("correction", lambda request: None, receipts.append)
+            correction = await self.sent()
+            self.feed(type="result", subtype="success", session_id="claude-session", user_message_uuid=initial["uuid"])
+            self.feed(type="user", isReplay=True, uuid=correction["uuid"], session_id="claude-session")
+            self.feed(type="result", subtype="success", session_id="other-session", user_message_uuid=correction["uuid"])
+            self.feed(type="result", subtype="success", user_message_uuid=correction["uuid"])
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(receipts, ["uncertain"])
+        self.assertTrue(live.finished)
+
+    async def test_agy_empty_prompt_response_hands_off_active_turn(self):
+        live, task = await self.start("agy")
+        self.feed(id=(await self.sent())["id"], result={"protocolVersion": 1})
+        self.feed(id=(await self.sent())["id"], result={"sessionId": "agy-session"})
+        initial = await self.sent()
+        receipts = []
+        live.offer("first correction", lambda request: None, receipts.append)
+        first = await self.sent()
+        self.assertEqual(first["method"], "session/prompt")
+        self.assertEqual(first["params"]["sessionId"], "agy-session")
+        self.feed(id=initial["id"], result={"stopReason": "end_turn"})
+        await asyncio.sleep(0)
+        live.offer("second correction", lambda request: None, receipts.append)
+        second = await self.sent()
+        self.feed(id=first["id"], result={"stopReason": "end_turn"})
+        self.feed(method="session/update", params={"sessionId": "agy-session", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "Corrected"}}})
+        self.feed(id=second["id"], result={"stopReason": "end_turn", "usage": {"outputTokens": 10}})
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(receipts, ["steered", "steered"])
+        self.assertIn('"response": "Corrected"', self.events.getvalue())
+
+    async def assert_agy_native_followup(self, failed):
+        live, task = await self.start("agy")
+        self.feed(id=(await self.sent())["id"], result={"protocolVersion": 1})
+        self.feed(id=(await self.sent())["id"], result={"sessionId": "agy-session"})
+        initial = await self.sent()
+        receipts = []
+        live.offer("first correction", lambda request: None, lambda status: receipts.append(("first", status)))
+        first = await self.sent()
+        self.feed(id=initial["id"], result={"stopReason": "end_turn"})
+        await asyncio.sleep(0)
+        live.offer("second correction", lambda request: None, lambda status: receipts.append(("second", status)))
+        second = await self.sent()
+        verdict = '\n{"task_outcome":"ready_for_review","tests":"passed","limitations":""}'
+        self.feed(method="session/update", params={"sessionId": "agy-session", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "First answer" + verdict}}})
+        self.feed(id=first["id"], result={"stopReason": "end_turn", "usage": {"outputTokens": 10}})
+        await asyncio.sleep(0)
+        self.assertEqual(receipts, [("first", "steered")])
+        for update in (None, {"sessionUpdate": "agent_message_chunk", "content": None},
+                       {"sessionUpdate": "agent_message_chunk", "content": {"text": None}}):
+            self.feed(method="session/update", params={"sessionId": "agy-session", "update": update})
+        if failed:
+            self.feed(id=second["id"], error={"message": "follow-up failed"})
+        else:
+            self.feed(method="session/update", params={"sessionId": "agy-session", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"text": "Second answer" + verdict}}})
+            self.feed(id=second["id"], result={"stopReason": "end_turn", "usage": {"outputTokens": 11}})
+        await asyncio.wait_for(task, 1)
+        result = json.loads(self.events.getvalue().splitlines()[-1])["result"]
+        self.assertEqual(receipts, [("first", "steered"), ("second", "uncertain" if failed else "continued")])
+        self.assertEqual(readable_answer(result["response"]), "" if failed else "Second answer")
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.jsonl"
+            events_path.write_text(self.events.getvalue())
+            parsed = parse_events(events_path, "agy")
+        expected_reply = "后续补充尚待处理。" if failed else "Second answer"
+        self.assertEqual(readable_answer(parsed["answer"]), f"First answer\n\n---\n\n{expected_reply}")
+        self.assertEqual(parsed["final_answer"], result["response"])
+        self.assertEqual(parsed["protocol_success"], not failed)
+        self.assertEqual(outcome(parsed["final_answer"])["task_outcome"],
+                         "needs_attention" if failed else "ready_for_review")
+
+    async def test_agy_native_followup_separates_answer_and_receipts(self):
+        await self.assert_agy_native_followup(failed=False)
+
+    async def test_agy_failed_native_followup_preserves_first_steer_receipt(self):
+        await self.assert_agy_native_followup(failed=True)

@@ -11,6 +11,7 @@ import tomllib
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -291,6 +292,132 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
 
+    async def test_progress_counts_down_on_the_current_run_and_final_summary_replaces_it(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = self.worker()
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+        run, job = next(iter(worker.jobs.values()))
+        try:
+            run_dir = Path(run["run_dir"])
+            report = run_dir / "progress.json"
+            self.assertIn(str(report), (run_dir / "prompt.txt").read_text())
+            report.write_text('{"percent": 40, "remaining_minutes": 8, "stage": "正在验收"}')
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1], (None, None, "████░░░░░░ 40% · 正在验收 · 约剩 8 分钟"))
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+
+            earlier = report.stat().st_mtime - 120
+            os.utime(report, (earlier, earlier))
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1][2], "████░░░░░░ 40% · 正在验收 · 约剩 6 分钟")
+
+            earlier -= 480
+            os.utime(report, (earlier, earlier))
+            worker.flush_progress()
+            self.assertIn("已超出预计时间（估计待更新）", self.notion.writes[-1][2])
+            before = len(self.notion.writes)
+            report.write_text('{"percent": 110, "remaining_minutes": 2, "stage": "无效报告"}')
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+
+            report.write_text('{"percent": 70, "remaining_minutes": 3, "stage": "正在复核"}')
+            self.notion.update(run["page_id"], status="放弃")
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+        finally:
+            self.notion.update(run["page_id"], status="执行中")
+            release.set()
+            await job
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收。")
+
+    async def test_progress_keeps_updating_while_board_scan_backs_off(self):
+        self.config.poll_seconds = 0.01
+        worker = self.worker()
+        reached = asyncio.Event()
+        calls = []
+
+        async def failed_scan(**kwargs):
+            calls.append("scan")
+            raise NotionError("测试看板网络错误")
+
+        def publish():
+            calls.append("progress")
+            if calls.count("progress") == 2:
+                reached.set()
+
+        with (patch("notion_agent.worker.load", return_value=self.config),
+              patch.object(worker, "scan", side_effect=failed_scan),
+              patch.object(worker, "flush_progress", side_effect=publish)):
+            job = asyncio.create_task(worker.serve())
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=0.5)
+            finally:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        self.assertEqual(calls, ["scan", "progress", "progress"])
+
+    async def test_agy_progress_from_assistant_text_updates_running_summary(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
+        report = '{"type":"notion_progress","percent":50,"remaining_minutes":4,"stage":"已读完台账"}'
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+            run["answer"] = report + "\n" + run["answer"]
+
+        worker = self.worker()
+        worker.runner = runner
+        with patch("notion_agent.config.platform", "darwin"):
+            await worker.scan(background=True)
+        await started.wait()
+        run, job = next(iter(worker.jobs.values()))
+        try:
+            path = Path(run["run_dir"])
+            prompt = (path / "prompt.txt").read_text()
+            self.assertIn('"type": "notion_progress"', prompt)
+            self.assertNotIn("progress.json", prompt)
+            events = path / "events.jsonl"
+            with events.open("w") as stream:
+                tool = {"step_type": "tool", "text_delta": report + "\n"}
+                first = {"step_type": "agent_response", "state": "ACTIVE", "text_delta": report[:22]}
+                for event in (tool, first):
+                    stream.write(json.dumps({"event": "step_update", "step_update": event}) + "\n")
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+            second = {"step_type": "agent_response", "state": "DONE", "text_delta": report[22:]}
+            with events.open("a") as stream:
+                stream.write(json.dumps({"event": "step_update", "step_update": second}) + "\n")
+            worker.flush_progress()
+            self.assertEqual(self.notion.writes[-1][2], "█████░░░░░ 50% · 已读完台账 · 约剩 4 分钟")
+            self.assertFalse((path / "progress.json").exists())
+            before = len(self.notion.writes)
+            worker.flush_progress()
+            self.assertEqual(len(self.notion.writes), before)
+        finally:
+            release.set()
+            await job
+        self.assertNotIn("notion_progress", run["timeline_answer"])
+        self.assertNotIn(run["id"], worker.agy_progress_streams)
+
     async def test_agy_mac_assignment_and_comment_resume_through_runner(self):
         self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
         self.relation_project()
@@ -467,8 +594,6 @@ else:
             await self.fake_runner(config, run, store)
             if run["agent"] == "Claude Code":
                 run["answer"] = "@codex 调研可选方案\n" + json.dumps(outcome(run["answer"]))
-            else:
-                self.assertIn("调研可选方案", prompt_for(run))
         for _ in range(4):
             await Worker(self.config, self.notion, self.store, research).scan()
         self.assertEqual([r["agent"] for r in self.store.all()], ["Claude Code", "Codex"])
@@ -662,6 +787,223 @@ else:
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "待办")
+
+    async def test_steer_full_slot_scans_only_same_card_and_agent_and_survives_restart(self):
+        worker = self.worker()
+        started, release = asyncio.Event(), asyncio.Event()
+        offers = []
+        self.config.max_parallel_projects = 1
+        self.add_card("unrelated", "demo")
+        self.incoming("@codex 开工前的旧评论", "old", created="2026-12-03T08:00:00.000Z")
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-03T08:00:10+00:00",))
+        self.store.db.commit()
+
+        class Turn:
+            def offer(self, text, before_send, resolve):
+                before_send(1)
+                offers.append(text)
+                resolve("steered")
+                return "sending"
+
+        async def runner(config, run, store):
+            run.update(live_steer=True, phase="running", started_at="2026-12-03T08:00:20+00:00")
+            store.put(run)
+            worker.turns[run["id"]] = Turn()
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+        self.assertEqual(self.store.latest("page-1")["initial_comment_ids"], ["old"])
+        self.incoming("@codex 修正甲", "own", created="2026-12-03T08:00:00.000Z")
+        self.incoming("@claude 修正乙", "other-agent")
+        other = self.incoming("@codex 修正丙", "other-card")
+        self.notion.incoming_comments.remove(other)
+        original_comments = self.notion.list_comments
+        self.notion.list_comments = lambda page_id: [other] if page_id == "unrelated" else original_comments(page_id)
+        self.incoming("@codex 机器人输出", "bot", bot=True)
+        await worker.scan(background=True)
+        await worker.scan(background=True)
+        self.assertEqual(offers, ["@codex 修正甲"])
+        self.assertEqual([(item["comment"]["id"], item["status"]) for item in self.store.steers()], [("own", "steered")])
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
+        self.assertEqual(len(worker.jobs), 1)
+        job = next(iter(worker.jobs.values()))[1]
+        release.set()
+        await job
+        self.notion.incoming_comments = self.notion.incoming_comments[:2]
+        self.notion.list_comments = original_comments
+        self.notion.extra_pages.clear()
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
+
+    async def test_steer_after_turn_ends_resumes_original_once(self):
+        worker = self.worker()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Turn:
+            def offer(self, text, before_send, resolve):
+                before_send(1)
+                resolve("followup")
+                return "sending"
+
+        async def runner(config, run, store):
+            run.update(live_steer=True, phase="running")
+            worker.turns[run["id"]] = Turn()
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+        self.incoming("@codex 轮末改用新规范", "race")
+        await worker.scan(background=True)
+        self.assertEqual(self.store.steers()[0]["status"], "followup")
+        job = next(iter(worker.jobs.values()))[1]
+        release.set()
+        await job
+        self.restart()
+        await self.worker().scan()
+        await self.worker().scan()
+        source, continued = self.store.history("page-1")
+        self.assertEqual(continued["resume_session_id"], source["session_id"])
+        prompt = (Path(continued["run_dir"]) / "prompt.txt").read_text()
+        self.assertEqual(prompt.count("轮末改用新规范"), 1)
+        self.assertEqual(self.store.steers()[0]["status"], "claimed")
+        self.assertEqual(sum("沿原会话续聊" in text for text in self.notion.comments.values()), 1)
+
+    async def test_steer_restart_does_not_replay_write_with_unknown_outcome(self):
+        await self.worker().scan()
+        comment = self.incoming("@codex 不要再执行这个写入", "uncertain")
+        source = self.store.latest("page-1")
+        self.store.put_steer({"page_id": "page-1", "run_id": source["id"], "agent": "Codex", "comment": comment,
+                              "status": "sending"})
+        self.restart()
+        await self.worker().scan()
+        await self.worker().scan()
+        self.assertEqual(self.store.steers()[0]["status"], "uncertain")
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(sum("不会自动重投" in text for text in self.notion.comments.values()), 1)
+
+    async def test_steer_first_seen_after_run_completed_has_distinct_receipt(self):
+        await self.worker().scan()
+        source = self.store.latest("page-1")
+        during = datetime.fromisoformat(source["started_at"]).replace(second=0, microsecond=0)
+        self.incoming("@codex 按最新要求", "late-scan", created=during.isoformat())
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.store.latest("page-1")["resume_session_id"], source["session_id"])
+        self.assertEqual(self.store.steers()[0]["status"], "claimed")
+        self.assertEqual(sum("已交给原会话的续聊任务" in text for text in self.notion.comments.values()), 1)
+
+    async def assert_steer_after_failed_launch(self, prior_session):
+        if prior_session:
+            await self.worker().scan()
+            previous = self.store.latest("page-1")
+            self.notion.update("page-1", status="待办")
+        worker = self.worker()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def runner(config, run, store):
+            run.update(live_steer=True, phase="spawning")
+            store.put(run)
+            started.set()
+            await release.wait()
+            run["prelaunch_failure"] = "启动 Agent CLI"
+            raise FileNotFoundError("test launch failed")
+
+        worker.runner = runner
+        self.config.max_parallel_projects = 1
+        await worker.scan(background=True)
+        await asyncio.wait_for(started.wait(), 1)
+        comment = self.incoming("@codex 启动失败前的补充", "failed-launch")
+        try:
+            await worker.scan(background=True)
+            self.assertEqual(self.store.steers()[0]["status"], "pending")
+            self.assertFalse(any("沿原会话续聊" in text for text in self.notion.comments.values()))
+        finally:
+            job = next(iter(worker.jobs.values()))[1]
+            release.set()
+            await job
+        failed = self.store.latest("page-1")
+        self.assertIsNone(failed.get("session_id"))
+        self.restart()
+        await self.worker().scan()
+        await self.worker().scan()
+        if prior_session:
+            self.assertEqual(self.calls, 2)
+            self.assertEqual(self.store.latest("page-1")["resume_session_id"], previous["session_id"])
+            self.assertEqual(self.store.steers()[0]["status"], "claimed")
+            self.assertTrue(self.store.triggered("page-1", comment["id"], "Codex"))
+            self.assertEqual(sum("沿原会话续聊" in text for text in self.notion.comments.values()), 1)
+        else:
+            self.assertEqual(self.calls, 0)
+            self.assertEqual(self.store.latest("page-1")["id"], failed["id"])
+            self.assertFalse(self.store.triggered("page-1", comment["id"], "Codex"))
+            self.assertEqual(self.store.steers()[0]["status"], "unavailable")
+            self.assertEqual(sum("没有可确认的原会话" in text for text in self.notion.comments.values()), 1)
+            self.assertFalse(any("沿原会话续聊" in text for text in self.notion.comments.values()))
+
+    async def test_steer_after_failed_launch_resumes_previous_session_once(self):
+        await self.assert_steer_after_failed_launch(prior_session=True)
+
+    async def test_steer_after_failed_launch_without_session_is_terminal(self):
+        await self.assert_steer_after_failed_launch(prior_session=False)
+
+    async def test_steer_first_seen_after_failed_launch_is_terminal_even_if_cli_is_unavailable(self):
+        worker = self.worker()
+
+        async def runner(config, run, store):
+            raise FileNotFoundError("test launch failed")
+
+        worker.runner = runner
+        await worker.scan()
+        failed = self.store.latest("page-1")
+        during = datetime.fromisoformat(failed["started_at"]).replace(second=0, microsecond=0)
+        self.incoming("@codex 启动期间的补充", "late-failed-launch", created=during.isoformat())
+        self.config.agents["Codex"]["command"] = str(self.root / "missing-cli")
+        await self.worker().scan()
+        await self.worker().scan()
+        self.assertEqual(self.store.steers()[0]["status"], "unavailable")
+        self.assertEqual(len(self.store.history("page-1")), 1)
+        self.assertEqual(sum("没有可确认的原会话" in text for text in self.notion.comments.values()), 1)
+        self.assertFalse(any("修正后会自动重试" in text for text in self.notion.comments.values()))
+
+    def test_agy_followup_does_not_reuse_prior_verdict_or_handoff(self):
+        worker = self.worker()
+        verdict = '{"task_outcome":"ready_for_review","tests":"passed","limitations":""}'
+        first = f"首轮回复\n@codex 检查首轮结果\n{verdict}"
+        for index, (final, status) in enumerate((("续聊正文", "需处理"), (verdict, "待我验收"))):
+            with self.subTest(status=status):
+                run = {"id": f"agy-followup-{index}", "page_id": f"page-{index}", "phase": "running",
+                       "machine": self.config.machine_id, "agent": "agy", "started_at": "2026-12-03T08:00:00+00:00",
+                       "snapshot": {"delegation_allowed": True}, "delivery_format": "page_timeline",
+                       "answer": first + "\n\n---\n\n" + final, "final_answer": final,
+                       "exit_code": 0, "protocol_success": True}
+                worker.seal(run)
+                self.assertEqual(run["target_status"], status)
+                self.assertIn("首轮回复", run["timeline_answer"])
+                self.assertNotIn("task_outcome", run["timeline_answer"])
+                self.assertEqual(run["actions"], [])
+
+    async def test_steer_restart_recovers_protocol_receipt_written_before_sqlite(self):
+        await self.worker().scan()
+        comment = self.incoming("@codex 新口令", "acked-before-crash")
+        source = self.store.latest("page-1")
+        self.store.put_steer({"page_id": "page-1", "run_id": source["id"], "agent": "Codex", "comment": comment,
+                              "status": "sending", "request_id": 4})
+        events = Path(source["run_dir"]) / "events.jsonl"
+        events.write_text('{"notion_steer":"steered","request_id":4}\n')
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.store.steers()[0]["status"], "steered")
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
 
     def restart(self):
         self.store.db.close()

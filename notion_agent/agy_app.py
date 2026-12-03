@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from . import project_sync
@@ -73,6 +74,37 @@ def server():
 
 def enabled(settings):
     return settings.get("transport", "agentapi") == "agentapi"
+
+
+class AgyAppTurn:
+    """Live-steer handle for a conversation owned by the Antigravity app."""
+
+    def __init__(self, settings, session):
+        self.settings = settings
+        self.session = session
+        self.active = True
+        self.inflight = set()
+
+    def offer(self, text, before_send, resolve):
+        if not self.active:
+            return "followup"
+        request = str(uuid.uuid4())
+        before_send(request)
+        self.inflight.add(request)
+        asyncio.get_running_loop().create_task(self._send(text, request, resolve))
+        return "sending"
+
+    async def _send(self, text, request, resolve):
+        try:
+            await asyncio.to_thread(call, self.settings, ["send-message", self.session, text])
+            status = "continued"
+        except Exception:
+            status = "uncertain"
+        self.inflight.discard(request)
+        resolve(request, status)
+
+    def close(self):
+        self.active = False
 
 
 def command(settings):
@@ -170,7 +202,7 @@ def summary(conversation_id):
             "busy": int(row[3] or 0), "modified": row[4], "agent_body": body.strip()}
 
 
-async def drive(config, run, run_dir, prompt, instructions, events, remember):
+async def drive(config, run, run_dir, prompt, instructions, events, remember, register_turn=None):
     """Start or continue an app conversation and wait for the app to finish the turn."""
     settings = run["agent_settings"]
     title = ((run.get("snapshot") or {}).get("title") or "").strip()
@@ -197,6 +229,8 @@ async def drive(config, run, run_dir, prompt, instructions, events, remember):
     if not session:
         raise AppServerError("agentapi 未返回会话 ID")
     remember(session)
+    if register_turn:
+        register_turn(AgyAppTurn(settings, session))
     problems = []
     answer = ""
     state = None

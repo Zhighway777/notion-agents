@@ -12,6 +12,7 @@ import tomllib
 from pathlib import Path
 
 from .config import agent_supported, initial, load, save
+from .explain import parse_share_url, run_explain
 from .notion import Notion
 from .runners import process_alive
 from .store import Store, machine_lock
@@ -37,6 +38,8 @@ def parser():
     resolve.add_argument("--confirm-stopped", action="store_true", required=True)
     service = sub.add_parser("service-files", help="生成 launchd/systemd 文件供安装")
     service.add_argument("--output", type=Path, default=Path("deploy/generated"))
+    explain = sub.add_parser("explain", help="基于本机最近已交付的主 Agent 会话打开只读解释分支")
+    explain.add_argument("url", help="Notion 任务卡分享链接")
     return p
 
 
@@ -64,7 +67,8 @@ def service_files(config, output):
 def main():
     args = parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    os.umask(0o077)
+    if args.action != "explain":
+        os.umask(0o077)
     try:
         return run(args)
     except (ValueError, RuntimeError, OSError, KeyError) as error:
@@ -98,6 +102,13 @@ def run(args):
             data.setdefault("projects", {})[args.key] = project
         save(data, path)
         print("配置已更新；项目下轮生效，机器名修改后需重启。使用 register 同步下拉选项。")
+        return
+    if args.action == "explain":
+        parse_share_url(args.url)
+        config = load(path)
+        code = run_explain(config, args.url)
+        if code:
+            raise SystemExit(code)
         return
     config = load(path)
     if args.action == "service-files":

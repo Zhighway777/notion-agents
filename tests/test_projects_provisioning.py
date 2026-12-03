@@ -452,8 +452,7 @@ class ProvisioningTests(unittest.IsolatedAsyncioTestCase):
                 # 3) Custom kind "写作" task succeeded and received its dedicated kind prompt!
                 self.assertEqual(value(task_card, "状态"), "待我验收")
                 self.assertEqual(len(captured_prompts), 1)
-                self.assertIn("--- 任务类型指引（写作）---", captured_prompts[0])
-                self.assertIn("写作类任务工作准则", captured_prompts[0])
+                self.assertNotIn("任务类型指引", captured_prompts[0])
             finally:
                 store.db.close()
 

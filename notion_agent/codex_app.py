@@ -16,6 +16,61 @@ class AppServerError(RuntimeError):
     pass
 
 
+class CodexAppTurn:
+    """Live-steer handle for a running app-server turn."""
+
+    def __init__(self, proc, events):
+        self.proc = proc
+        self.events = events
+        self.session = None
+        self.turn = None
+        self.active = False
+        self.inflight = {}
+        self.serial = 0
+
+    def offer(self, text, before_send, resolve):
+        if not self.active or self.proc.stdin.is_closing():
+            return "followup"
+        self.serial += 1
+        request = f"steer-{self.serial}"
+        before_send(request)
+        self.inflight[request] = resolve
+        try:
+            self.proc.stdin.write((json.dumps({
+                "jsonrpc": "2.0", "id": request, "method": "turn/steer",
+                "params": {"threadId": self.session, "expectedTurnId": self.turn,
+                           "input": [{"type": "text", "text": text}]},
+            }, ensure_ascii=False) + "\n").encode())
+        except (OSError, ValueError):
+            self.resolve(request, "uncertain")
+            return "uncertain"
+        return "sending"
+
+    def handle(self, event):
+        request = event.get("id")
+        if request not in self.inflight:
+            return False
+        if "error" in event:
+            self.resolve(request, "uncertain")
+        else:
+            result = event.get("result") or {}
+            self.resolve(request, "steered" if result.get("turnId") == self.turn else "uncertain")
+        return True
+
+    def resolve(self, request, status):
+        callback = self.inflight.pop(request, None)
+        self.events.write(json.dumps({"notion_steer": status, "request_id": request},
+                                     ensure_ascii=False) + "\n")
+        self.events.flush()
+        if callback:
+            callback(status)
+
+    def close(self):
+        self.active = False
+        for request in list(self.inflight):
+            self.resolve(request, "uncertain")
+
+
 def enabled(settings):
     return settings.get("transport", "app-server") == "app-server"
 
@@ -53,13 +108,14 @@ def sandbox(settings):
     return "workspace-write"
 
 
-async def drive(proc, run, run_dir, prompt, instructions, events):
+async def drive(proc, run, run_dir, prompt, instructions, events, register_turn=None):
     """Run one turn over JSON-RPC and return the same shape as runners.parse_events."""
     answer = ""
     session = None
     problems = []
     status = None
     next_id = 1
+    turn = CodexAppTurn(proc, events)
 
     def send(message):
         proc.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
@@ -87,6 +143,8 @@ async def drive(proc, run, run_dir, prompt, instructions, events):
         send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         while True:
             event = await read()
+            if turn.handle(event):
+                continue
             if event.get("id") == request_id and "method" not in event:
                 if "error" in event:
                     raise AppServerError(f"{method} 失败：{json.dumps(event['error'], ensure_ascii=False)}")
@@ -119,6 +177,9 @@ async def drive(proc, run, run_dir, prompt, instructions, events):
                 except AppServerError:
                     pass
             session = (await request("thread/start", params))["thread"]["id"]
+        turn.session = session
+        if register_turn:
+            register_turn(turn)
         title = ((run.get("snapshot") or {}).get("title") or "").strip()
         if title:
             # Cosmetic: the sidebar otherwise shows the whole prompt as the thread title.
@@ -129,8 +190,12 @@ async def drive(proc, run, run_dir, prompt, instructions, events):
         turn = (await request("turn/start", {"threadId": session,
                                              "input": [{"type": "text", "text": prompt}]}))["turn"]
         turn_id = turn["id"]
+        turn.turn = turn_id
+        turn.active = True
         while True:
             event = await read()
+            if turn.handle(event):
+                continue
             method = event.get("method")
             if method == "item/completed":
                 item = event["params"].get("item", {})
@@ -141,11 +206,14 @@ async def drive(proc, run, run_dir, prompt, instructions, events):
             elif method == "turn/completed" and event["params"]["turn"].get("id") == turn_id:
                 finished = event["params"]["turn"]
                 status = finished.get("status")
+                turn.active = False
                 if finished.get("error"):
                     problems.append(str(finished["error"].get("message") or finished["error"]))
                 break
     except (AppServerError, KeyError, ValueError) as error:
         problems.append(f"{type(error).__name__}: {error}")
+    finally:
+        turn.close()
     (run_dir / "last-message.txt").write_text(answer, encoding="utf-8")
     return {"session_id": session, "answer": answer,
             "protocol_success": status == "completed" and not problems and bool(session),

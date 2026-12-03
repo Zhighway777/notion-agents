@@ -126,8 +126,12 @@ def load(path: Path) -> Config:
         binary = agent.get("command", "")
         if not Path(binary).is_absolute():
             raise ValueError(f"{name} command 必须是绝对路径")
+        if "live_steer" in agent and not isinstance(agent["live_steer"], bool):
+            raise ValueError(f"{name} live_steer 必须为布尔值")
         if name == "agy":
             validate_agy(agent)
+            if "acp_model" in agent and (not isinstance(agent["acp_model"], str) or not agent["acp_model"].strip()):
+                raise ValueError("agy acp_model 必须是非空字符串")
         if name == "Codex":
             servers = agent.get("memory_mcp_servers", [])
             if not isinstance(servers, list) or not all(

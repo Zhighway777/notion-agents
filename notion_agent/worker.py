@@ -14,7 +14,8 @@ from pathlib import Path
 from . import kinds, project_sync, workspace
 from .config import AGENT_NAMES, agent_supported, load
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
-from .runners import child_environment, execute, process_alive, parse_events
+from .progress import AgyProgressStream, PROGRESS_MESSAGE, file_summary
+from .runners import child_environment, execute, json_events, process_alive, parse_events
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +69,36 @@ def no_session_created(run):
                                                       "NotionRequestRejected: Notion GET users/me: ")))
 
 
+def comment_during_run(comment, run, since):
+    created = datetime.fromisoformat(comment["created_time"].replace("Z", "+00:00"))
+    started = datetime.fromisoformat(run["started_at"])
+    baseline = run.get("initial_comment_ids")
+    if baseline is None:
+        if created < max(started, since):
+            return False
+    elif comment["id"] in baseline or created < started.replace(second=0, microsecond=0):
+        return False
+    ended = run.get("ended_at")
+    return not ended or created <= datetime.fromisoformat(ended)
+
+
+def steer_resume_source(history, run_id, agent):
+    for index, run in enumerate(history):
+        if run["id"] != run_id or run["agent"] != agent:
+            continue
+        source = run
+        if no_session_created(run):
+            source = next((prior for prior in reversed(history[:index]) if prior["agent"] == agent
+                           and not no_session_created(prior)), None)
+        if (source and (source.get("session_id") or source.get("resume_session_id"))
+                and source["snapshot"]["project"] == run["snapshot"]["project"]
+                and Path(source.get("workspace") or source["project_settings"]["path"]).resolve()
+                == Path(run.get("workspace") or run["project_settings"]["path"]).resolve()):
+            return source
+        break
+    return None
+
+
 def checked(page, name):
     prop = page.get("properties", {}).get(name, {})
     return prop.get("type") == "checkbox" and prop.get("checkbox") is True
@@ -100,8 +131,22 @@ def fingerprint(snapshot):
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
     kind_name = (task.get("kind") or "").strip()
-    kind_guide = (run.get("kind_instructions") or "").strip()
-    kind_section = f"\n--- 任务类型指引（{kind_name}）---\n{kind_guide}\n" if kind_name and kind_guide else ""
+    progress = ""
+    if run.get("primary", True) and run.get("run_dir"):
+        example = {"percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
+        if run["agent"] == "agy":
+            example = {"type": PROGRESS_MESSAGE, **example}
+            delivery = "直接在助理消息中输出一行进度 JSON，单独成行并以换行结束。调度器负责接收和回写。"
+        else:
+            path = Path(run["run_dir"]) / "progress.json"
+            delivery = f"将最新进度写入 {path}。先写同目录临时文件，再原子替换目标文件。"
+        progress = (
+            f"执行进度：开工制定计划后、阶段变化时，或继续工作约三分钟后有机会时，"
+            f"{delivery}\n内容示例：{json.dumps(example, ensure_ascii=False)}。"
+            "进度用 0 到 99 的整数，预计剩余时间用 1 到 1440 的整数分钟，无法估计时用 null。"
+            "按实际完成的工作估计，阶段用一句用户可见且不含私密信息的描述。"
+            "进度无法上报时继续执行任务。\n\n"
+        )
     prompt = f"""你正在执行由用户通过 Notion 明确派发给本机的任务。
 任务：{task['title']}
 任务类型：{kind_name or '未指定'}
@@ -120,8 +165,7 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 {{"task_outcome":"ready_for_review","tests":"实际测试事实","limitations":"剩余限制"}}
 如果未完成任务或需要用户输入，task_outcome 用 needs_attention。
 只有任务验收条件满足时才用 ready_for_review。代码任务请如实报告测试命令与输出；无需命令测试的调研/学习等任务在 tests 中说明核查事实或不适用。
-{kind_section}
---- 用户的任务正文 ---
+{progress}--- 用户的任务正文 ---
 {task['body']}
 """
     if parent := task.get("parent"):
@@ -196,7 +240,8 @@ def readable_answer(answer):
             metadata = json.loads(line)
         except ValueError:
             continue
-        if isinstance(metadata, dict) and metadata.get("task_outcome") in ("ready_for_review", "needs_attention"):
+        if isinstance(metadata, dict) and (metadata.get("task_outcome") in ("ready_for_review", "needs_attention")
+                                           or metadata.get("type") == PROGRESS_MESSAGE):
             hidden.add(index)
             if index > 0 and lines[index - 1].strip() in ("```", "```json"):
                 if index + 1 < len(lines) and lines[index + 1].strip() == "```":
@@ -228,6 +273,8 @@ class Worker:
         self.store = store
         self.runner = runner
         self.jobs = {}
+        self.turns = {}
+        self.agy_progress_streams = {}
         self.claim_notice_task = None
         self.kind_pages = {}
 
@@ -287,6 +334,8 @@ class Worker:
 
     def finish_job(self, run_id, task):
         self.jobs.pop(run_id)
+        self.turns.pop(run_id, None)
+        self.agy_progress_streams.pop(run_id, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             log.error("运行 %s 等待恢复：%s: %s", run_id, type(error).__name__, error)
 
@@ -423,24 +472,6 @@ class Worker:
             for name in created:
                 log.info("自动初始化任务类型 %s 并生成提示词页面", name)
 
-    def resolve_kind_instructions(self, kind_name: str) -> str:
-        clean = (kind_name or "").strip()
-        if not clean:
-            return ""
-        info = self.kind_pages.get(clean)
-        if info and info.get("page_id"):
-            remote_body = self.notion.body(info["page_id"]).strip()
-            if remote_body:
-                if self.config.kind_prompts_dir:
-                    self.config.kind_prompts_dir.mkdir(parents=True, exist_ok=True)
-                    kinds.local_prompt_file(self.config.kind_prompts_dir, clean).write_text(
-                        remote_body + "\n", encoding="utf-8"
-                    )
-                return remote_body
-        if self.config.kind_prompts_dir and (self.config.kinds_data_source_id or self.config.projects_root):
-            return kinds.ensure_local_kind_prompt(self.config.kind_prompts_dir, clean)
-        return kinds.default_kind_prompt(clean)
-
     def route_matches(self, page, run):
         page = self.effective_page(page)
         route_agent = run.get("route_agent", run["agent"])
@@ -469,7 +500,8 @@ class Worker:
         if verify_resume and run.get("resume_session_id") and session != run["resume_session_id"]:
             run["error"] = "CLI 未确认恢复指定的原会话"
             run["session_id"] = None
-        verdict = outcome(run.get("answer", ""))
+        final_answer = run.get("final_answer", run.get("answer", ""))
+        verdict = outcome(final_answer)
         run["verdict"] = verdict
         run["target_status"] = ("待我验收" if run.get("exit_code") == 0 and run.get("protocol_success")
             and not run.get("error") and verdict["task_outcome"] == "ready_for_review" else "需处理")
@@ -483,7 +515,9 @@ class Worker:
                   + (run.get("answer") or "没有最终回答，请查看本机日志。"))
         run["chunks"] = [report[i:i + 54000] for i in range(0, len(report), 54000)]
         if run.get("delivery_format") in ("conversation", "page_timeline"):
-            answer = readable_answer(run.get("answer", "")) or "这次没能完成任务，需要你确认后再继续。"
+            final_reply = readable_answer(final_answer)
+            answer = readable_answer(run["answer"]) if "final_answer" in run else final_reply
+            answer = answer or "这次没能完成任务，需要你确认后再继续。"
             if step := run.get("prelaunch_failure"):
                 retry = ("再在正文新增一行 @ 点名 Agent" if run.get("trigger", {}).get("source") == "body"
                          else "再新增评论用 @ 点名 Agent")
@@ -491,7 +525,7 @@ class Worker:
             elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
-            run["actions"] = [action for action in delegation_request(run, answer)
+            run["actions"] = [action for action in delegation_request(run, final_reply)
                               if agent_supported(action["agent"])] if succeeded else []
             automatic = run.get("automatic")
             if run.get("delivery_format") == "conversation":
@@ -824,7 +858,8 @@ class Worker:
             return
         self.notion.update(page["id"], status="草稿", summary="未接单：" + reason)
 
-    async def accept(self, page, trigger=None, agent=None, comments=(), *, background=False, automatic=None, source=None):
+    async def accept(self, page, trigger=None, agent=None, comments=(), *, background=False, automatic=None, source=None,
+                     steer_source=None):
         # Re-read full input immediately before local claim, no shell interpolation.
         self.refresh_projects()
         raw_page = self.notion.page(page["id"])
@@ -874,6 +909,10 @@ class Worker:
         # CLI session, whether it arrived as a body paragraph, a comment or a re-dispatch.
         previous = next((r for r in reversed(history) if r["agent"] == run_agent and not no_session_created(r)),
                         None)
+        if steer_source:
+            previous = steer_resume_source(history, steer_source, run_agent)
+            if not previous:
+                raise ValueError("补充指令所绑定的原会话无法确认")
         if automatic and automatic["kind"] == "续跑":
             previous = self.store.get(automatic["origin"])
             if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != agent:
@@ -910,13 +949,6 @@ class Worker:
         if len((guide + project.get("instructions", "")).encode("utf-8")) > 64000:
             decline("使用说明与项目指令合计超过 64000 字节")
             return
-        try:
-            kind_instructions = self.resolve_kind_instructions(snapshot["kind"])
-            if len(kind_instructions.encode("utf-8")) > 32000:
-                raise ValueError("类型提示词正文超过 32000 字节，请缩短")
-        except ValueError as error:
-            decline("类型提示词读取失败：" + str(error))
-            return
         check = self.effective_page(self.notion.page(page["id"]))
         if fingerprint(task_snapshot(check, body)) != fingerprint(snapshot) or check.get("last_edited_time") != page.get("last_edited_time"):
             log.info("任务正在编辑，本轮跳过 %s", page["id"])
@@ -932,16 +964,24 @@ class Worker:
             return
         if background and self.project_busy(page, Path(prepared["workspace"])):
             return
+        started_at = now()
+        initial_comments = {}
+        try:
+            initial_comments["initial_comment_ids"] = [comment["id"] for comment in self.notion.list_comments(page["id"])]
+        except NotionError as error:
+            log.warning("启动前无法建立评论基线：%s", error)
         run_dir.mkdir(parents=True, mode=0o700)
         run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
                "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
                "agent": run_agent, "agent_settings": self.config.agents[run_agent],
                "project_settings": project,
-               "run_dir": str(run_dir), "started_at": now(), "delivery_format": "page_timeline",
-               "kind_instructions": kind_instructions,
-               "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide}, **prepared}
+               "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
+               "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
+               **prepared, **initial_comments}
         run["execution_data_source_id"] = self.config.execution_data_source_id
         run["primary"] = primary
+        if background and self.runner is execute and run["agent_settings"].get("live_steer", True):
+            run["live_steer"] = True
         if trigger:
             run.update(trigger=trigger, agent=agent, agent_settings=self.config.agents[agent],
                        route_agent=snapshot["agent"], discussion_id=trigger.get("discussion_id"),
@@ -1000,14 +1040,16 @@ class Worker:
                 self.schedule_claim_notices()
             self.flush_stats(run)
             (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
-            (run_dir / "kind-instructions.txt").write_text(run.get("kind_instructions", ""))
             (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
             agy_settings = config.agents.get("agy")
             agy_enabled = bool(agent_supported("agy") and agy_settings and agy_settings.get("enabled", True))
             (run_dir / "prompt.txt").write_text(prompt_for(run, agy_enabled=agy_enabled))
             self.store.put(run)
             prelaunch_step = "准备启动 Agent CLI"
-            await self.runner(config, run, self.store)
+            if self.runner is execute and run.get("live_steer"):
+                await execute(config, run, self.store, register_turn=lambda turn: self.turns.__setitem__(run["id"], turn))
+            else:
+                await self.runner(config, run, self.store)
         except asyncio.CancelledError:
             self.seal(run, "服务停止，任务中断；请检查保留的工作区和日志",
                       prelaunch_failure=prelaunch_step if run["phase"] == "claimed" else None)
@@ -1019,8 +1061,40 @@ class Worker:
             self.seal(run)
         self.try_deliver(run)
 
+    def flush_progress(self):
+        current_time = datetime.now(timezone.utc).timestamp()
+        for run, task in self.jobs.values():
+            if task.done() or run["phase"] != "running" or not run.get("primary", True):
+                continue
+            path = Path(run["run_dir"])
+            if run["agent"] == "agy":
+                stream = self.agy_progress_streams.get(run["id"])
+                if stream is None:
+                    stream = self.agy_progress_streams[run["id"]] = AgyProgressStream()
+                summary = stream.summary(path / "events.jsonl", current_time)
+            else:
+                summary = file_summary(path / "progress.json", current_time)
+            if summary is None or summary == run.get("last_progress_summary"):
+                continue
+            try:
+                page = self.notion.page(run["page_id"])
+                if (page.get("archived") or page.get("in_trash") or value(page, "状态") != "执行中"
+                        or value(page, "最近运行 ID") != run["id"]):
+                    continue
+                if value(page, "运行摘要") != summary:
+                    self.notion.update(run["page_id"], summary=summary)
+                run["last_progress_summary"] = summary
+            except NotionError as error:
+                log.warning("执行进度回写待重试：%s", error)
+
+    async def publish_progress(self):
+        while True:
+            self.flush_progress()
+            await asyncio.sleep(self.config.poll_seconds)
+
     async def scan(self, dry_run=False, *, background=False):
         if not dry_run:
+            await self.scan_steers()
             self.recover()
             self.flush_stats()
             self.schedule_claim_notices()
@@ -1033,7 +1107,7 @@ class Worker:
         if not dry_run:
             await self.sync_ide_projects()
         self.refresh_kinds(sync=not dry_run)
-        if not dry_run and await self.scan_triggers(background=background):
+        if not dry_run and await self.scan_comments(background=background):
             return []
         if getattr(self.notion, "project_property_type", None) == "relation":
             rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects))
@@ -1089,8 +1163,108 @@ class Worker:
             await self.claim_notice_task
         return result
 
-    async def scan_triggers(self, *, background=False):
-        """Poll all local issues for new instructions; durable triggers prevent replay."""
+    def recover_steer(self, item):
+        prior = self.store.get(item["run_id"])
+        if item["status"] == "pending" and (not prior or prior.get("ended_at")):
+            self.store.steer_status(item, "followup")
+        elif item["status"] == "sending":
+            events = Path(prior["run_dir"]) / "events.jsonl" if prior else None
+            recovered = None
+            if item.get("request_id") is not None and events and events.is_file():
+                recovered = next((event["notion_steer"] for event in json_events(events)
+                                  if event.get("request_id") == item["request_id"] and
+                                  event.get("notion_steer") in ("steered", "continued", "followup", "uncertain")), None)
+            if recovered or not prior or not process_alive(prior):
+                self.store.steer_status(item, recovered or "uncertain")
+
+    async def scan_steers(self):
+        since = datetime.fromisoformat(self.store.comments_since)
+        async def scan_one(run, task):
+            try:
+                await self.scan_live_comments(run, task, since)
+            except Exception as error:
+                log.warning("补充指令扫描待重试：%s: %s", type(error).__name__, error)
+        await asyncio.gather(*(scan_one(run, task) for run, task in self.jobs.values()))
+        for item in self.store.steers(outstanding=True):
+            try:
+                if item["run_id"] not in self.jobs:
+                    self.recover_steer(item)
+                await self.steer_notice(item)
+            except Exception as error:
+                log.warning("补充指令回执待重试：%s: %s", type(error).__name__, error)
+
+    async def scan_live_comments(self, run, task, since):
+        page_id, agent = run["page_id"], run["agent"]
+        page = await asyncio.to_thread(self.notion.page, page_id)
+        if (page.get("archived") or page.get("in_trash") or
+                not await asyncio.to_thread(self.route_matches, page, copy.deepcopy(run))):
+            return
+        if run["primary"] and (value(page, "最近运行 ID") != run["id"] or
+                               value(page, "状态") not in ("执行中", run.get("target_status"))):
+            return
+        known = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page_id)}
+        sent = self.store.sent_comment_ids(page_id)
+        comments = await asyncio.to_thread(self.notion.list_comments, page_id)
+        for comment in comments:
+            if (comment["id"] in sent or comment["id"] == run.get("trigger", {}).get("id") or
+                    self.store.triggered(page_id, comment["id"], agent)):
+                continue
+            if not comment_during_run(comment, run, since):
+                continue
+            text = text_of(comment.get("rich_text", []))
+            instruction = re.sub(rf"(?<![A-Za-z0-9_@])@({AGENT_ALIAS_PATTERN})(?![A-Za-z0-9_-])", "", text, flags=re.I)
+            if (not instruction.strip() or agent not in mentioned_agents(text) or
+                    await asyncio.to_thread(self.notion.comment_author_is_bot, comment)):
+                continue
+            key = (comment["id"], agent)
+            item = known.get(key)
+            if item is None:
+                item = {"page_id": page_id, "agent": agent, "run_id": run["id"], "comment": comment,
+                        "status": "pending"}
+                self.store.put_steer(item)
+                known[key] = item
+        for item in known.values():
+            if item["status"] != "pending" or item["run_id"] != run["id"]:
+                continue
+            turn = self.turns.get(run["id"])
+            if task.done() or not run.get("live_steer"):
+                self.store.steer_status(item, "followup")
+            elif turn and run["phase"] == "running":
+                status = turn.offer(text_of(item["comment"].get("rich_text", [])),
+                                    lambda request: self.store.steer_status(item, "sending", request),
+                                    lambda result, item=item: self.store.steer_status(item, result))
+                if status == "followup":
+                    self.store.steer_status(item, status)
+
+    async def steer_notice(self, item):
+        if item["status"] == "followup":
+            history = self.store.history(item["page_id"])
+            if not steer_resume_source(history, item["run_id"], item["agent"]):
+                prior = next((run for run in history if run["id"] == item["run_id"]), None)
+                if prior and not prior.get("ended_at"):
+                    return
+                self.store.steer_status(item, "unavailable")
+        messages = {"steered": "补充已送入当前轮。", "followup": "当前轮未接收补充，将沿原会话续聊。",
+                    "claimed": "当前轮未接收补充，已交给原会话的续聊任务。",
+                    "continued": "补充已由原会话的后续输入处理；调度器不会再投递。",
+                    "unavailable": "当前轮未接收补充，也没有可确认的原会话可续聊；这条补充不会自动重试。请核对后另发新指令。",
+                    "uncertain": "无法确认补充是否已送达；为避免重复执行，不会自动重投，请核对该轮结果。"}
+        if item["status"] not in messages:
+            return
+        operation = item.setdefault("notice", {})
+        if operation.get("comment_id"):
+            return
+        message = operation.get("message") or item["agent"] + "：" + messages[item["status"]]
+        post = getattr(self.notion, "post_comment_async", None)
+        params = (item["page_id"], message, operation, lambda: self.store.steer_notice(item, operation),
+                  item["comment"].get("discussion_id"))
+        if post:
+            await post(*params, display_name="调度程序")
+        else:
+            self.notion.post_comment(*params, display_name="调度程序")
+
+    async def scan_comments(self, *, background=False):
+        """Poll all local issues, regardless of status; durable triggers prevent replay."""
         if getattr(self.notion, "project_property_type", None) == "relation":
             rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects), status=None)
         else:
@@ -1113,7 +1287,7 @@ class Worker:
         return False
 
     # Historical name; the trigger source is now configurable (body by default).
-    scan_comments = scan_triggers
+    scan_triggers = scan_comments
 
     async def scan_page_triggers(self, page, since, background):
         source = self.config.trigger_source
@@ -1160,31 +1334,62 @@ class Worker:
         return False
 
     async def scan_page_comments(self, page, since, background):
-        comments = self.notion.list_comments(page["id"])
+        comments = list(self.notion.list_comments(page["id"]))
         sent_ids = self.store.sent_comment_ids(page["id"])
+        steers = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page["id"])}
+        visible_ids = {comment["id"] for comment in comments}
+        saved_followups = {item["comment"]["id"]: item["comment"] for item in steers.values()
+                           if item["status"] == "followup" and item["comment"]["id"] not in visible_ids}
+        comments.extend(saved_followups.values())
+        comments.sort(key=lambda comment: datetime.fromisoformat(comment["created_time"].replace("Z", "+00:00")))
+        excluded = {key[0] for key, item in steers.items() if item["status"] in ("steered", "continued", "sending", "uncertain")}
+        history = self.store.history(page["id"])
+        visible = []
         for comment in comments:
+            if comment["id"] not in excluded:
+                visible.append(comment)
             # Personal API tokens can attribute our replies to a person.
             # Receipts distinguish them from that same person's real requests.
             if comment["id"] in sent_ids:
                 continue
-            if datetime.fromisoformat(comment["created_time"].replace("Z", "+00:00")) < since:
-                continue
+            created = datetime.fromisoformat(comment["created_time"].replace("Z", "+00:00"))
             agents = mentioned_agents(text_of(comment.get("rich_text", [])))
             if not agents or self.notion.comment_author_is_bot(comment):
                 continue
+            if comment["id"] not in visible_ids:
+                agents = [agent for agent in agents if (comment["id"], agent) in steers]
             for agent in agents:
                 if self.store.triggered(page["id"], comment["id"], agent):
                     continue
+                item = steers.get((comment["id"], agent))
+                if item and item["status"] != "followup":
+                    continue
+                previous = None if item else next((run for run in reversed(history) if run["agent"] == agent
+                                                  and run.get("ended_at") and comment_during_run(comment, run, since)), None)
+                if not item and not previous and created < since:
+                    continue
                 if (reason := self.candidate(page, agent)) in (WAITING, AGY_MAC_ONLY):
                     continue
-                if reason:
-                    self.comment_problem(page, comment, agent, reason)
-                    continue
                 try:
-                    await self.accept(page, comment, agent, comments[:comments.index(comment) + 1], background=background)
+                    if previous:
+                        item = {"page_id": page["id"], "agent": agent, "run_id": previous["id"],
+                                "comment": comment, "status": "followup"}
+                        self.store.put_steer(item)
+                    if item and not steer_resume_source(history, item["run_id"], agent):
+                        await self.steer_notice(item)
+                        continue
+                    if reason:
+                        self.comment_problem(page, comment, agent, reason)
+                        continue
+                    await self.accept(page, item["comment"] if item else comment, agent,
+                                      visible if comment["id"] in excluded else visible[:-1],
+                                      background=background, steer_source=item["run_id"] if item else None)
                 except ValueError as error:
                     self.comment_problem(page, comment, agent, str(error))
                 if self.store.triggered(page["id"], comment["id"], agent):
+                    if item and not item.get("notice", {}).get("comment_id"):
+                        item["status"] = "claimed"
+                        await self.steer_notice(item)
                     return True
         return False
 
@@ -1236,6 +1441,7 @@ class Worker:
     async def serve(self):
         log.info("服务启动：机器 %s，每 %s 秒扫描一次", self.config.machine_id, self.config.poll_seconds)
         delay = self.config.poll_seconds
+        progress_job = asyncio.create_task(self.publish_progress())
         try:
             while True:
                 try:
@@ -1243,7 +1449,7 @@ class Worker:
                     if refreshed.state_dir != self.config.state_dir or refreshed.machine_id != self.config.machine_id or refreshed.data_source_id != self.config.data_source_id:
                         raise ValueError("修改机器名、state_dir 或任务库后请重启服务")
                     self.config = refreshed
-                    for _ in range(max(0, refreshed.max_parallel_projects - len(self.jobs))):
+                    for _ in range(max(1, refreshed.max_parallel_projects - len(self.jobs))):
                         before = len(self.jobs)
                         await self.scan(background=True)
                         if len(self.jobs) == before:
@@ -1256,7 +1462,7 @@ class Worker:
                     delay = min(max(delay * 2, 1), 300)
                 await asyncio.sleep(delay)
         finally:
-            jobs = [job for _, job in self.jobs.values()]
+            jobs = [progress_job, *(job for _, job in self.jobs.values())]
             if self.claim_notice_task is not None:
                 jobs.append(self.claim_notice_task)
             for job in jobs:
