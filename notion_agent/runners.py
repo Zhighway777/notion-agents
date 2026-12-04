@@ -219,9 +219,9 @@ async def execute(config, run, store, *, register_turn=None):
     if not register_turn and agent == "agy":
         prompt = agy.stdin(prompt, task_instructions(run_dir))
     resume = run.get("resume_session_id")
+    app_server = agent == "Codex" and codex_app.enabled(settings)
     argv = (live_command(agent, settings, run_dir, resume, disable_memory) if register_turn and not app_server else
             command(agent, settings, run_dir, resume, disable_memory=disable_memory))
-    app_server = agent == "Codex" and codex_app.enabled(settings)
     with (run_dir / "events.jsonl").open("w") as stdout, (run_dir / "stderr.log").open("w") as stderr:
         # Persist the uncertainty window before process creation. Recovery never starts it twice.
         run["phase"] = "spawning"

@@ -187,9 +187,9 @@ async def drive(proc, run, run_dir, prompt, instructions, events, register_turn=
                 await request("thread/name/set", {"threadId": session, "name": title[:100]})
             except AppServerError:
                 pass
-        turn = (await request("turn/start", {"threadId": session,
-                                             "input": [{"type": "text", "text": prompt}]}))["turn"]
-        turn_id = turn["id"]
+        started = (await request("turn/start", {"threadId": session,
+                                                "input": [{"type": "text", "text": prompt}]}))["turn"]
+        turn_id = started["id"]
         turn.turn = turn_id
         turn.active = True
         while True:
